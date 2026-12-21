@@ -1,0 +1,8 @@
+insightface>=0.7
+onnxruntime>=1.17
+opencv-python-headless>=4.8
+numpy>=1.26
+scikit-learn>=1.4
+pillow>=10.0
+pillow-heif>=0.16
+pytest>=8.0
