@@ -28,9 +28,9 @@ Requer Windows e [Python 3.12](https://www.python.org/downloads/) (o InsightFace
 1. Abra `Organizar Fotos.bat`.
 2. **Escolher pasta…** e **Analisar**. Leva ~0,3 a 1 s por foto na CPU. Pode parar e continuar depois: o que já foi analisado fica salvo.
 3. Ao terminar, a janela mostra todas as fotos numeradas na ordem sugerida. Cada pessoa reconhecida tem um retângulo azul com P1, P2…
-4. Ajuste o que quiser: clique para marcar (Ctrl ou Shift para várias) e arraste para outra posição. A ordem ajustada fica salva; **Refazer sugestão** descarta os ajustes.
+4. Ajuste o que quiser: clique para marcar (Ctrl ou Shift para várias) e arraste para outra posição. Para mover para longe, clique com o botão direito (ou Ctrl+M) e escolha **Mover para posição…** com o número desejado; também há **Mover para o início** e **Mover para o fim**. As fotos marcadas vão juntas, na ordem em que estavam. A ordem ajustada fica salva; **Refazer sugestão** descarta os ajustes.
 5. O **Rigor** muda quando duas fotos contam como a mesma pessoa: diminua se a mesma pessoa for vista como duas, aumente se pessoas diferentes forem vistas como uma. Ele não mexe numa ordem que você ajustou nem numa ordem já aplicada; para recalcular, use **Refazer sugestão** (isso descarta as fotos que você arrastou).
-6. No menu **Exibir > Por rosto**, a lista de pessoas aparece à esquerda; clique numa para ver só as fotos dela (o número continua sendo a posição na ordem). **Exibir > Ordem sugerida** volta à lista completa, onde dá para arrastar. Atalhos: Ctrl+1 e Ctrl+2.
+6. No menu **Exibir > Por rosto**, a lista de pessoas aparece à esquerda; clique numa para ver só as fotos dela (o número continua sendo a posição na ordem). Ali também dá para usar o botão direito para mover uma foto para a posição N. **Exibir > Ordem sugerida** volta à lista completa, onde dá para arrastar. Atalhos: Ctrl+1 e Ctrl+2.
 7. **Simular** mostra a lista de renomeações sem mexer em nada. **Aplicar** renomeia na ordem da tela.
 8. **Desfazer última ação** volta um passo (renomeação ou mudança de ordem). **Restaurar nomes originais** volta tudo ao nome de origem (e também pode ser desfeito).
 

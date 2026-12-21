@@ -30,6 +30,7 @@ import ctypes
 import hashlib
 import json
 import os
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -191,6 +192,18 @@ def _hide_on_windows(path: Path) -> None:
             pass
 
 
+def _replace(src: Path, dst: Path, tries: int = 20) -> None:
+    """os.replace that waits out a brief lock (antivirus or indexer reading the new file)."""
+    for attempt in range(tries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == tries - 1:
+                raise
+            time.sleep(0.05)
+
+
 def _tmp_name(index: int, dst: str) -> str:
     return f"{TMP_MARK}{index}~{dst}"
 
@@ -285,11 +298,11 @@ class Library:
         }
         tmp = self.state_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-        os.replace(tmp, self.state_path)
+        _replace(tmp, self.state_path)
         for path, arrays in ((self.emb_path, embeddings), (self.look_path, looks)):
             tmp_npz = path.with_name(path.stem + ".tmp.npz")
             np.savez(tmp_npz, **arrays)
-            os.replace(tmp_npz, path)
+            _replace(tmp_npz, path)
 
     def _recover_pending(self) -> None:
         """Finish a rename (or undo) interrupted between its two phases.
@@ -463,8 +476,11 @@ class Library:
         faces = [(p.key, i) for p in photos for i in p.main_faces()]
         cluster_of: dict[tuple[str, int], int] = {}
         if faces:
-            emb = np.stack([self.photos[k].faces[i].embedding for k, i in faces])
-            cluster_of = dict(zip(faces, _cluster(emb, threshold)))
+            # The tree depends only on the faces; the slider just cuts it elsewhere.
+            if getattr(self, "_tree_for", None) != faces:
+                emb = np.stack([self.photos[k].faces[i].embedding for k, i in faces])
+                self._tree, self._tree_for = _face_tree(emb), list(faces)
+            cluster_of = dict(zip(faces, _cluster(self._tree, len(faces), threshold)))
         photos_of: dict[int, set[str]] = {}
         for (k, _), c in cluster_of.items():
             photos_of.setdefault(c, set()).add(k)
@@ -692,6 +708,15 @@ class Library:
         return img
 
 
+def move_block(keys: list[str], selected: set[str], position: int) -> list[str]:
+    """Move the selected photos, in their current order, so the first lands at
+    ``position`` (1-based) of the result; past the end means the end."""
+    moving = [k for k in keys if k in selected]
+    rest = [k for k in keys if k not in selected]
+    at = min(max(position, 1), len(rest) + 1) - 1
+    return rest[:at] + moving + rest[at:]
+
+
 def _image_distance(photos: list[Photo]) -> np.ndarray:
     """0 (same picture) .. 1 between the tiny look descriptors of the photos."""
     looks = np.stack([p.look if p.look is not None else np.zeros(LOOK_SIDE**2 * 3, np.float32) for p in photos])
@@ -732,15 +757,21 @@ def _chain(items: list[int], dist: np.ndarray) -> list[int]:
     return [items[k] for k in path]
 
 
-def _cluster(emb: np.ndarray, threshold: float) -> list[int]:
-    if len(emb) == 1:
-        return [0]
-    from sklearn.cluster import AgglomerativeClustering
+def _face_tree(emb: np.ndarray) -> np.ndarray | None:
+    """Average-linkage tree over cosine distance; cutting it at a threshold gives the people."""
+    if len(emb) < 2:
+        return None
+    from scipy.cluster.hierarchy import linkage  # far lighter to import than scikit-learn
 
-    model = AgglomerativeClustering(
-        n_clusters=None, metric="cosine", linkage="average", distance_threshold=threshold
-    )
-    return [int(x) for x in model.fit_predict(emb)]
+    return linkage(emb, "average", metric="cosine")
+
+
+def _cluster(tree: np.ndarray | None, n: int, threshold: float) -> list[int]:
+    if tree is None:
+        return [0] * n
+    from scipy.cluster.hierarchy import fcluster
+
+    return [int(x) for x in fcluster(tree, t=threshold, criterion="distance")]
 
 
 class InsightFaceDetector:

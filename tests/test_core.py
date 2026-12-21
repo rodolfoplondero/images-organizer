@@ -323,3 +323,15 @@ def test_take_with_a_missed_face_stays_in_its_burst(party: Path):
     make_photo(party, "b2.png", [(1, 30, LEFT + 1, 40)], 31, BLUE, hidden=[(2, 30, RIGHT, 40)])
     seq = order(open_lib(party))
     assert contiguous(seq, {"b1.png", "d1.png", "f1.png", "b2.png"})
+
+
+def test_move_block_lands_at_the_asked_position():
+    from organizer.core import move_block
+
+    keys = [f"k{i}" for i in range(1, 11)]
+    assert move_block(keys, {"k8"}, 2).index("k8") == 1  # backward
+    assert move_block(keys, {"k2"}, 8).index("k2") == 7  # forward
+    moved = move_block(keys, {"k9", "k3"}, 5)
+    assert moved[4:6] == ["k3", "k9"] and len(moved) == 10  # block keeps its order
+    assert move_block(keys, {"k1"}, 99)[-1] == "k1"
+    assert move_block(keys, {"k5"}, 0)[0] == "k5"

@@ -7,11 +7,11 @@ import queue
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from PIL import ImageTk
 
-from .core import DEFAULT_THRESHOLD, InsightFaceDetector, Library, PlanResult, Proposal
+from .core import DEFAULT_THRESHOLD, InsightFaceDetector, Library, PlanResult, Proposal, move_block
 
 THUMB = 150
 # Slider 0..100 ("rigor"): higher rigor = smaller distance threshold = more people told apart.
@@ -19,11 +19,12 @@ T_MAX, T_MIN = 0.75, 0.35
 SELECTED, DROP, IDLE = "#1a73e8", "#f29900", "#ddd"
 PERSON_HINT = (
     "Fotos da pessoa escolhida à esquerda; o número é a posição na ordem. "
-    "Duplo clique abre a foto. Para mudar a ordem, volte para Exibir > Ordem sugerida."
+    "Botão direito (Ctrl+M) move as fotos marcadas para a posição N. Duplo clique abre a foto."
 )
 HINT = (
     "Ordem sugerida: cada foto seguida da mais parecida (pessoas, posição dos rostos e imagem). "
-    "Clique para marcar (Ctrl ou Shift para várias) e arraste para outra posição. Duplo clique abre a foto."
+    "Clique para marcar (Ctrl ou Shift para várias) e arraste, ou use o botão direito (Ctrl+M) para "
+    "mover para a posição N. Duplo clique abre a foto."
 )
 
 
@@ -40,7 +41,7 @@ class ThumbLoader:
 
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.jobs: queue.Queue = queue.Queue()
+        self.jobs: queue.LifoQueue = queue.LifoQueue()  # newest first: what is on screen now
         self.done: queue.Queue = queue.Queue()
         self.generation = 0
         threading.Thread(target=self._work, daemon=True).start()
@@ -69,7 +70,7 @@ class ThumbLoader:
 
     def _poll(self) -> None:
         try:
-            while True:
+            for _ in range(12):  # a few per tick keeps scrolling smooth
                 gen, img, callback = self.done.get_nowait()
                 if gen == self.generation:
                     try:
@@ -78,7 +79,7 @@ class ThumbLoader:
                         pass  # widget already destroyed
         except queue.Empty:
             pass
-        self.root.after(60, self._poll)
+        self.root.after(30, self._poll)
 
 
 class ScrollFrame(ttk.Frame):
@@ -104,25 +105,39 @@ class ScrollFrame(ttk.Frame):
         self.canvas.yview_moveto(0)
 
 
-class Cell:
-    """One photo in the grid: number, thumbnail, file name."""
+class Gallery(ttk.Frame):
+    """Photo grid drawn as items on one canvas, so hundreds of photos scroll smoothly."""
 
-    def __init__(self, app: "App", key: str):
+    def __init__(self, parent, on_scroll, **kw):
+        super().__init__(parent, **kw)
+        self.canvas = tk.Canvas(self, highlightthickness=0, bg="#f4f4f4")
+        self.bar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self._scrolled)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.bar.pack(side="right", fill="y")
+        self.on_scroll = on_scroll
+        self.canvas.bind("<Enter>", lambda e: self.canvas.bind_all("<MouseWheel>", self._wheel))
+        self.canvas.bind("<Leave>", lambda e: self.canvas.unbind_all("<MouseWheel>"))
+
+    def _scrolled(self, first, last) -> None:
+        self.bar.set(first, last)
+        self.on_scroll()
+
+    def _wheel(self, event) -> None:
+        self.canvas.yview_scroll(int(-event.delta / 120) * 3, "units")
+
+    def clear(self) -> None:
+        self.canvas.delete("all")
+        self.canvas.configure(scrollregion=(0, 0, 0, 0))
+        self.canvas.yview_moveto(0)
+
+
+class Cell:
+    """Canvas items of one photo: frame, picture area, number, picture, file name."""
+
+    def __init__(self, key: str):
         self.key = key
-        self.frame = tk.Frame(app.gallery.inner, padx=4, pady=4, highlightthickness=3, highlightbackground=IDLE)
-        self.number = ttk.Label(self.frame, font=("Segoe UI", 9, "bold"))
-        self.number.pack()
-        self.pic = tk.Label(self.frame, image=app._blank(app.thumb), bg="#eee", cursor="hand2")
-        self.pic.pack()
-        name = app.lib.photos[key].original
-        short = name if len(name) <= 24 else name[:21] + "…"
-        ttk.Label(self.frame, text=short, foreground="#444").pack()
-        for w in (self.frame, self.pic, self.number):
-            w.cell = self  # lets the drop find the cell under the pointer
-            w.bind("<ButtonPress-1>", lambda e: app._press(self, e))
-            w.bind("<B1-Motion>", app._motion)
-            w.bind("<ButtonRelease-1>", app._release)
-            w.bind("<Double-Button-1>", lambda e: app._open_photo(app.lib.photos[self.key].current))
+        self.rect = self.area = self.number = self.pic = self.name = 0
 
 
 class App:
@@ -138,7 +153,10 @@ class App:
         self.drag: dict | None = None
         self.drop_cell: Cell | None = None
         self.columns = 0
-        self.images: list[ImageTk.PhotoImage] = []  # keep references alive
+        self.images: dict[str, ImageTk.PhotoImage] = {}  # thumbnails on or near the screen
+        self.pending: set[str] = set()  # thumbnails asked for, not back yet
+        self.people_images: list[ImageTk.PhotoImage] = []
+        self._load_job = None
         self.worker: threading.Thread | None = None
         self.stop_flag = threading.Event()
         self.events: queue.Queue = queue.Queue()
@@ -208,10 +226,16 @@ class App:
         body.pack(fill="both", expand=True)
         self.people_panel = ScrollFrame(body, padding=(8, 0, 0, 8))
         self.people_panel.canvas.configure(width=int(150 * self.k))
-        self.gallery = ScrollFrame(body, padding=(8, 0, 8, 8))
+        self.gallery = Gallery(body, self._schedule_load, padding=(8, 0, 8, 8))
         self.gallery.pack(side="right", fill="both", expand=True)
         self._build_menu()
-        self.gallery.canvas.bind("<Configure>", lambda e: self._layout(), add="+")
+        canvas = self.gallery.canvas
+        canvas.bind("<Configure>", lambda e: self._layout(), add="+")
+        canvas.bind("<ButtonPress-1>", self._canvas_press)
+        canvas.bind("<B1-Motion>", self._motion)
+        canvas.bind("<ButtonRelease-1>", self._release)
+        canvas.bind("<Double-Button-1>", self._canvas_double)
+        canvas.bind("<Button-3>", self._context)
 
     def _build_menu(self) -> None:
         menu = tk.Menu(self.root)
@@ -225,6 +249,7 @@ class App:
         editar = tk.Menu(menu, tearoff=False)
         editar.add_command(label="Desfazer última ação", command=self._undo_if_possible, accelerator="Ctrl+Z")
         editar.add_command(label="Refazer sugestão", command=self._reset_if_possible)
+        editar.add_command(label="Mover seleção para posição…", command=self._idle(self._ask_position, True), accelerator="Ctrl+M")
         editar.add_separator()
         editar.add_command(label="Simular", command=self._idle(self._simulate, need_keys=True))
         editar.add_command(label="Aplicar", command=self._idle(self._apply, need_keys=True))
@@ -241,6 +266,7 @@ class App:
         self.root.bind_all("<Control-o>", lambda e: self._idle(self._choose_folder)())
         self.root.bind_all("<F5>", lambda e: self.lib and self._analyze_or_stop())
         self.root.bind_all("<Control-z>", lambda e: self._undo_if_possible())
+        self.root.bind_all("<Control-m>", lambda e: self._idle(self._ask_position, True)())
         self.root.bind_all("<Control-Key-1>", lambda e: self._set_view("order"))
         self.root.bind_all("<Control-Key-2>", lambda e: self._set_view("person"))
 
@@ -277,6 +303,7 @@ class App:
             self.people_panel.pack(side="left", fill="y", before=self.gallery)
         else:
             self.people_panel.pack_forget()
+        self.selected &= set(self._visible())  # never move photos that are not on screen
         self._paint_people()
         self._layout(force=True)
         self.gallery.canvas.yview_moveto(0)
@@ -289,7 +316,7 @@ class App:
             n = len(self.proposal.by_person().get(self.person, []))
             self.status_var.set(
                 f"P{self.person}: {n} foto{'s' if n != 1 else ''} (número = posição na ordem). "
-                "Para arrastar, volte para Exibir > Ordem sugerida."
+                "Botão direito move para a posição N."
             )
         elif self.view.get() == "order":
             kind = "ajustada por você" if self.proposal.manual else "sugerida"
@@ -298,6 +325,7 @@ class App:
     def _render_people(self) -> None:
         """Left panel of the "person" view: one card per recognized person."""
         self.people_panel.clear()
+        self.people_images = []
         self.person_cards = {}
         groups = self.proposal.by_person() if self.proposal else {}
         if self.person not in groups:
@@ -320,7 +348,7 @@ class App:
             self.person_cards[num] = card
 
             def show(photo, label=pic):
-                self.images.append(photo)
+                self.people_images.append(photo)
                 label.configure(image=photo)
 
             self.thumbs.request(self.lib, best[0], [], size, show, face=best[1])
@@ -376,6 +404,8 @@ class App:
         self.proposal = None
         self.keys = []
         self.cells = {}
+        self.images = {}
+        self.pending = set()
         self.thumbs.cancel_all()
         self.gallery.clear()
         self.status_var.set(f"{len(self.lib.image_files())} fotos na pasta. Clique em Analisar.")
@@ -459,27 +489,40 @@ class App:
     def _render(self) -> None:
         self.thumbs.cancel_all()
         self.gallery.clear()
-        self.images.clear()
+        self.images = {}
+        self.pending = set()
         self.cells = {}
         self.columns = 0
+        canvas = self.gallery.canvas
+        bold, small = ("Segoe UI", 9, "bold"), ("Segoe UI", 9)
         for key in self.keys:
-            cell = Cell(self, key)
-            self.cells[key] = cell
-
-            def show(photo, label=cell.pic):
-                self.images.append(photo)
-                label.configure(image=photo)
-
-            self.thumbs.request(self.lib, key, self.proposal.marks.get(key, []), self.thumb, show)
+            c = Cell(key)
+            tag = "k" + key
+            name = self.lib.photos[key].original
+            short = name if len(name) <= 24 else name[:21] + "…"
+            c.rect = canvas.create_rectangle(0, 0, 0, 0, outline=IDLE, width=max(2, int(3 * self.k)), fill="white", tags=tag)
+            c.area = canvas.create_rectangle(0, 0, 0, 0, outline="", fill="#e8e8e8", tags=tag)
+            c.number = canvas.create_text(0, 0, font=bold, anchor="n", tags=tag)
+            c.pic = canvas.create_image(0, 0, anchor="center", tags=tag)
+            c.name = canvas.create_text(0, 0, text=short, font=small, fill="#444", anchor="n", tags=tag)
+            self.cells[key] = c
         self._render_people()
         self._layout(force=True)
 
+    def _box(self) -> tuple[int, int, int, int]:
+        """Cell width, cell height, margin and top of the picture inside a cell."""
+        k = self.k
+        top = int(26 * k)
+        return self.thumb + int(22 * k), top + self.thumb + int(30 * k), int(6 * k), top
+
     def _layout(self, force: bool = False) -> None:
-        """Place cells in reading order; called after a drop or when the window resizes."""
+        """Place cells in reading order; called after a move or when the window resizes."""
         if not self.cells:
             return
-        width = self.gallery.canvas.winfo_width()
-        cols = max(1, width // (self.thumb + int(22 * self.k)))
+        canvas = self.gallery.canvas
+        cw, ch, m, top = self._box()
+        width = canvas.winfo_width()
+        cols = max(1, (width - 2 * m) // cw)
         if cols == self.columns and not force:
             return
         self.columns = cols
@@ -487,23 +530,86 @@ class App:
         visible = self._visible()
         shown = set(visible)
         position = {k: i for i, k in enumerate(self.keys)}
-        for key, cell in self.cells.items():
+        for key in self.cells:
             if key not in shown:
-                cell.frame.grid_remove()
+                canvas.itemconfigure("k" + key, state="hidden")
+        t = self.thumb
         for i, key in enumerate(visible):
-            cell = self.cells[key]
-            cell.frame.grid(row=i // cols, column=i % cols, padx=3, pady=3, sticky="n")
-            cell.number.configure(text=f"{position[key] + 1:0{digits}d}")
-            cell.frame.configure(highlightbackground=SELECTED if key in self.selected else IDLE)
+            c = self.cells[key]
+            x0, y0 = m + (i % cols) * cw, m + (i // cols) * ch
+            cx = x0 + cw / 2
+            canvas.itemconfigure("k" + key, state="normal")
+            canvas.coords(c.rect, x0 + 3, y0 + 3, x0 + cw - 3, y0 + ch - 3)
+            canvas.coords(c.area, cx - t / 2, y0 + top, cx + t / 2, y0 + top + t)
+            canvas.coords(c.number, cx, y0 + int(7 * self.k))
+            canvas.coords(c.pic, cx, y0 + top + t / 2)
+            canvas.coords(c.name, cx, y0 + top + t + int(5 * self.k))
+            canvas.itemconfigure(c.number, text=f"{position[key] + 1:0{digits}d}")
+            canvas.itemconfigure(c.rect, outline=SELECTED if key in self.selected else IDLE)
+        rows = -(-len(visible) // cols)
+        canvas.configure(scrollregion=(0, 0, width, 2 * m + rows * ch), yscrollincrement=max(1, ch // 6))
+        self._schedule_load()
+
+    def _schedule_load(self) -> None:
+        if not self._load_job:
+            self._load_job = self.root.after(40, self._load_visible)
+
+    def _load_visible(self) -> None:
+        """Thumbnails only for the rows on screen (plus a little), freeing far-away ones."""
+        self._load_job = None
+        if not self.cells or not self.columns or not self.proposal:
+            return
+        canvas = self.gallery.canvas
+        cw, ch, m, _ = self._box()
+        cols = self.columns
+        top = canvas.canvasy(0)
+        r0 = max(0, int((top - m) // ch))
+        r1 = int((top + canvas.winfo_height() - m) // ch)
+        visible = self._visible()
+        keep = set(visible[max(0, r0 - 8) * cols : (r1 + 9) * cols])
+        for key in [k for k in self.images if k not in keep]:
+            del self.images[key]
+            canvas.itemconfigure(self.cells[key].pic, image="")
+        # Rows on screen first (the loader takes the newest request first).
+        wanted = visible[max(0, r0 - 2) * cols : (r1 + 3) * cols]
+        on_screen = set(visible[r0 * cols : (r1 + 1) * cols])
+        for key in sorted(wanted, key=lambda k: k in on_screen):
+            if key in self.images or key in self.pending:
+                continue
+            self.pending.add(key)
+            self.thumbs.request(
+                self.lib, key, self.proposal.marks.get(key, []), self.thumb, lambda photo, k=key: self._thumb_ready(k, photo)
+            )
+
+    def _thumb_ready(self, key: str, photo) -> None:
+        self.pending.discard(key)
+        if key in self.cells:
+            self.images[key] = photo
+            self.gallery.canvas.itemconfigure(self.cells[key].pic, image=photo)
 
     # ------------------------------------------------------- select and drag
+
+    def _canvas_press(self, event) -> None:
+        self.gallery.canvas.focus_set()
+        cell = self._cell_at(event.x_root, event.y_root)
+        if cell:
+            self._press(cell, event)
+        elif not event.state & 0x0005:
+            self.selected = set()
+            self._paint_selection()
+
+    def _canvas_double(self, event) -> None:
+        cell = self._cell_at(event.x_root, event.y_root)
+        if cell:
+            self._open_photo(self.lib.photos[cell.key].current)
 
     def _press(self, cell: Cell, event) -> None:
         ctrl = bool(event.state & 0x0004)
         shift = bool(event.state & 0x0001)
-        if shift and self.anchor in self.cells:
-            a, b = sorted((self.keys.index(self.anchor), self.keys.index(cell.key)))
-            self.selected |= set(self.keys[a : b + 1])
+        visible = self._visible()
+        if shift and self.anchor in visible:
+            a, b = sorted((visible.index(self.anchor), visible.index(cell.key)))
+            self.selected |= set(visible[a : b + 1])
         elif ctrl:
             self.selected ^= {cell.key}
             self.anchor = cell.key
@@ -525,16 +631,18 @@ class App:
         self.drag["x"], self.drag["y"] = event.x_root, event.y_root
         self._highlight_drop()
 
+    def _outline(self, key: str) -> str:
+        return SELECTED if key in self.selected else IDLE
+
     def _highlight_drop(self) -> None:
         target = self._cell_at(self.drag["x"], self.drag["y"])
         if target is not self.drop_cell:
+            canvas = self.gallery.canvas
             if self.drop_cell and self.drop_cell.key in self.cells:
-                self.drop_cell.frame.configure(
-                    highlightbackground=SELECTED if self.drop_cell.key in self.selected else IDLE
-                )
+                canvas.itemconfigure(self.drop_cell.rect, outline=self._outline(self.drop_cell.key))
             self.drop_cell = target
             if target:
-                target.frame.configure(highlightbackground=DROP)
+                canvas.itemconfigure(target.rect, outline=DROP)
 
     def _release(self, event) -> None:
         drag, self.drag = self.drag, None
@@ -552,7 +660,9 @@ class App:
         if target is None:
             self._paint_selection()
             return
-        after = event.x_root > target.frame.winfo_rootx() + target.frame.winfo_width() / 2
+        canvas = self.gallery.canvas
+        x0, _, x1, _ = canvas.coords(target.rect)
+        after = canvas.canvasx(event.x_root - canvas.winfo_rootx()) > (x0 + x1) / 2
         self._move_selected(target.key, after)
 
     def _move_selected(self, target: str, after: bool) -> None:
@@ -562,24 +672,93 @@ class App:
             return
         rest = [k for k in self.keys if k not in self.selected]
         at = rest.index(target) + (1 if after else 0)
-        self.keys = rest[:at] + moving + rest[at:]
+        self._set_order(rest[:at] + moving + rest[at:], scroll=False)
+
+    def _set_order(self, keys: list[str], scroll: bool = True) -> None:
+        moving = [k for k in keys if k in self.selected]
+        if keys == self.keys or not moving:
+            self._paint_selection()
+            return
+        self.keys = keys
         self.lib.set_order(self.keys)
         self._layout(force=True)
+        if scroll:
+            self._scroll_to(moving[0])
+        n = len(moving)
         self.status_var.set(
-            f"{len(moving)} foto(s) movidas para a posição {self.keys.index(moving[0]) + 1}. "
-            "Clique em Aplicar para renomear os arquivos."
+            f"{n} foto{'s' if n != 1 else ''} movida{'s' if n != 1 else ''} para a posição "
+            f"{self.keys.index(moving[0]) + 1}. Clique em Aplicar para renomear os arquivos."
         )
         self._set_busy(False)
 
+    def _move_to(self, position: int) -> None:
+        self._set_order(move_block(self.keys, self.selected, position))
+
+    def _ask_position(self) -> None:
+        if not self.selected:
+            messagebox.showinfo("Mover para posição", "Clique numa foto (Ctrl ou Shift para várias) e tente de novo.")
+            return
+        first = min(self.keys.index(k) for k in self.selected) + 1
+        n = len(self.selected)
+        value = simpledialog.askinteger(
+            "Mover para posição",
+            f"Nova posição para {n} foto{'s' if n != 1 else ''} (1 a {len(self.keys)}):",
+            parent=self.root,
+            minvalue=1,
+            maxvalue=len(self.keys),
+            initialvalue=first,
+        )
+        if value:
+            self._move_to(value)
+
+    def _context(self, event) -> None:
+        cell = self._cell_at(event.x_root, event.y_root)
+        if not cell or self._busy():
+            return
+        if cell.key not in self.selected:
+            self.selected = {cell.key}
+            self.anchor = cell.key
+            self._paint_selection()
+        n = len(self.selected)
+        menu = tk.Menu(self.root, tearoff=False)
+        what = f"{n} foto{'s' if n != 1 else ''}"
+        menu.add_command(label=f"Mover para posição… ({what})", command=self._idle(self._ask_position, True), accelerator="Ctrl+M")
+        menu.add_command(label="Mover para o início", command=self._idle(lambda: self._move_to(1), True))
+        menu.add_command(label="Mover para o fim", command=self._idle(lambda: self._move_to(len(self.keys)), True))
+        menu.add_separator()
+        menu.add_command(label="Abrir foto", command=lambda: self._open_photo(self.lib.photos[cell.key].current))
+        menu.tk_popup(event.x_root, event.y_root)
+
     def _paint_selection(self) -> None:
-        for key, cell in self.cells.items():
-            cell.frame.configure(highlightbackground=SELECTED if key in self.selected else IDLE)
+        canvas = self.gallery.canvas
+        for key, c in self.cells.items():
+            canvas.itemconfigure(c.rect, outline=self._outline(key))
 
     def _cell_at(self, x: int, y: int) -> Cell | None:
-        w = self.root.winfo_containing(x, y)
-        while w is not None and not hasattr(w, "cell"):
-            w = w.master
-        return getattr(w, "cell", None)
+        canvas = self.gallery.canvas
+        px, py = x - canvas.winfo_rootx(), y - canvas.winfo_rooty()
+        if not self.columns or not (0 <= px < canvas.winfo_width() and 0 <= py < canvas.winfo_height()):
+            return None
+        cw, ch, m, _ = self._box()
+        col = int((canvas.canvasx(px) - m) // cw)
+        row = int((canvas.canvasy(py) - m) // ch)
+        if col < 0 or row < 0 or col >= self.columns:
+            return None
+        i = row * self.columns + col
+        visible = self._visible()
+        return self.cells.get(visible[i]) if i < len(visible) else None
+
+    def _scroll_to(self, key: str) -> None:
+        visible = self._visible()
+        if key not in visible or not self.columns:
+            return
+        canvas = self.gallery.canvas
+        cw, ch, m, _ = self._box()
+        y = m + (visible.index(key) // self.columns) * ch
+        total = float(str(canvas.cget("scrollregion")).split()[3]) or 1.0
+        top, height = canvas.canvasy(0), canvas.winfo_height()
+        if y < top or y + ch > top + height:
+            canvas.yview_moveto(max(0.0, y - (height - ch) / 2) / total)
 
     def _autoscroll(self) -> None:
         """While dragging, scroll when the pointer is near the top or bottom edge."""
@@ -589,12 +768,11 @@ class App:
         y = self.drag["y"] - canvas.winfo_rooty()
         edge = int(50 * self.k)
         if y < edge:
-            canvas.yview_scroll(-1, "units")
+            canvas.yview_scroll(-2, "units")
         elif y > canvas.winfo_height() - edge:
-            canvas.yview_scroll(1, "units")
-        self.root.update_idletasks()
+            canvas.yview_scroll(2, "units")
         self._highlight_drop()
-        self.root.after(60, self._autoscroll)
+        self.root.after(50, self._autoscroll)
 
     def _blank(self, size: int) -> tk.PhotoImage:
         if size not in self.blanks:
@@ -654,7 +832,16 @@ class App:
     def _undo(self) -> None:
         if self.lib.last_step_is_order():
             self.lib.undo()
-            self._regroup(refresh_status=False)
+            old = self.keys
+            self.keys = list(self.lib.propose(rigor_to_threshold(self.rigor.get())).keys)
+            if set(self.keys) == set(self.cells):  # same photos: just move them back, keep the scroll
+                changed = next((k for k, o in zip(self.keys, old) if k != o), None)
+                self._layout(force=True)
+                if changed:
+                    self._scroll_to(changed)
+                self._set_busy(False)
+            else:
+                self._regroup(refresh_status=False)
             self.status_var.set("Última mudança de ordem desfeita.")
             return
         if not messagebox.askyesno("Desfazer", "Desfazer a última renomeação dos arquivos?", parent=self.root):
