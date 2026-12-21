@@ -1,0 +1,12 @@
+# Local agent and tracker files
+.claude/
+TRACKER.md
+TRACKER.html
+TRACKER-archive.md
+TRACKER.pt-BR.json
+.ticktick-sync.json
+notes/
+
+# OS
+Thumbs.db
+.DS_Store
