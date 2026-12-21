@@ -7,6 +7,21 @@ TRACKER.pt-BR.json
 .ticktick-sync.json
 notes/
 
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.log
+
+# App state and test images
+.images-organizer/
+samples/
+*.jpg
+*.jpeg
+*.png
+*.heic
+
 # OS
 Thumbs.db
 .DS_Store
