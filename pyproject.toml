@@ -1,0 +1,14 @@
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+extend-exclude = ["samples"]
+
+[tool.ruff.lint]
+# Errors, pyflakes, import order, bugbear and pyupgrade.
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.bandit]
+exclude_dirs = ["tests", ".venv", "samples"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

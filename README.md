@@ -58,3 +58,13 @@ Apagar essa pasta não afeta as fotos, mas perde o histórico de desfazer e o ca
 ```
 
 Os testes usam um detector falso e não precisam do modelo. A lógica fica em `organizer/core.py` e a janela em `organizer/gui.py`.
+
+## Desenvolvimento
+
+O GitHub Actions (`.github/workflows/ci.yml`) roda em cada pull request e em cada push para `main`:
+
+- **Formato:** Prettier (Markdown, YAML, JSON), `ruff format` e `ruff check` (Python).
+- **Segurança:** Bandit no código (falha a partir de severidade média) e pip-audit nas dependências.
+- **Testes:** `pytest` no Ubuntu e no Windows, só com `requirements-test.txt` (os testes usam um detector de rostos falso).
+
+Para rodar localmente: `ruff format . && ruff check . && python -m pytest -q`.

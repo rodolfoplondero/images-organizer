@@ -249,7 +249,9 @@ class App:
         editar = tk.Menu(menu, tearoff=False)
         editar.add_command(label="Desfazer última ação", command=self._undo_if_possible, accelerator="Ctrl+Z")
         editar.add_command(label="Refazer sugestão", command=self._reset_if_possible)
-        editar.add_command(label="Mover seleção para posição…", command=self._idle(self._ask_position, True), accelerator="Ctrl+M")
+        editar.add_command(
+            label="Mover seleção para posição…", command=self._idle(self._ask_position, True), accelerator="Ctrl+M"
+        )
         editar.add_separator()
         editar.add_command(label="Simular", command=self._idle(self._simulate, need_keys=True))
         editar.add_command(label="Aplicar", command=self._idle(self._apply, need_keys=True))
@@ -500,7 +502,9 @@ class App:
             tag = "k" + key
             name = self.lib.photos[key].original
             short = name if len(name) <= 24 else name[:21] + "…"
-            c.rect = canvas.create_rectangle(0, 0, 0, 0, outline=IDLE, width=max(2, int(3 * self.k)), fill="white", tags=tag)
+            c.rect = canvas.create_rectangle(
+                0, 0, 0, 0, outline=IDLE, width=max(2, int(3 * self.k)), fill="white", tags=tag
+            )
             c.area = canvas.create_rectangle(0, 0, 0, 0, outline="", fill="#e8e8e8", tags=tag)
             c.number = canvas.create_text(0, 0, font=bold, anchor="n", tags=tag)
             c.pic = canvas.create_image(0, 0, anchor="center", tags=tag)
@@ -578,7 +582,11 @@ class App:
                 continue
             self.pending.add(key)
             self.thumbs.request(
-                self.lib, key, self.proposal.marks.get(key, []), self.thumb, lambda photo, k=key: self._thumb_ready(k, photo)
+                self.lib,
+                key,
+                self.proposal.marks.get(key, []),
+                self.thumb,
+                lambda photo, k=key: self._thumb_ready(k, photo),
             )
 
     def _thumb_ready(self, key: str, photo) -> None:
@@ -722,7 +730,9 @@ class App:
         n = len(self.selected)
         menu = tk.Menu(self.root, tearoff=False)
         what = f"{n} foto{'s' if n != 1 else ''}"
-        menu.add_command(label=f"Mover para posição… ({what})", command=self._idle(self._ask_position, True), accelerator="Ctrl+M")
+        menu.add_command(
+            label=f"Mover para posição… ({what})", command=self._idle(self._ask_position, True), accelerator="Ctrl+M"
+        )
         menu.add_command(label="Mover para o início", command=self._idle(lambda: self._move_to(1), True))
         menu.add_command(label="Mover para o fim", command=self._idle(lambda: self._move_to(len(self.keys)), True))
         menu.add_separator()
@@ -835,7 +845,7 @@ class App:
             old = self.keys
             self.keys = list(self.lib.propose(rigor_to_threshold(self.rigor.get())).keys)
             if set(self.keys) == set(self.cells):  # same photos: just move them back, keep the scroll
-                changed = next((k for k, o in zip(self.keys, old) if k != o), None)
+                changed = next((k for k, o in zip(self.keys, old, strict=False) if k != o), None)
                 self._layout(force=True)
                 if changed:
                     self._scroll_to(changed)

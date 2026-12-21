@@ -31,10 +31,10 @@ import hashlib
 import json
 import os
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
@@ -177,7 +177,7 @@ def image_look(img: Image.Image) -> np.ndarray:
 
 
 def file_sha1(path: Path) -> str:
-    h = hashlib.sha1()
+    h = hashlib.sha1(usedforsecurity=False)  # file identity, not security
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
@@ -315,7 +315,7 @@ class Library:
             for path in self.folder.iterdir():
                 if not path.name.startswith(TMP_MARK):
                     continue
-                final = path.name[len(TMP_MARK):].split("~", 1)[-1]
+                final = path.name[len(TMP_MARK) :].split("~", 1)[-1]
                 target = self.folder / final
                 if final and not target.exists():
                     os.rename(path, target)
@@ -480,7 +480,7 @@ class Library:
             if getattr(self, "_tree_for", None) != faces:
                 emb = np.stack([self.photos[k].faces[i].embedding for k, i in faces])
                 self._tree, self._tree_for = _face_tree(emb), list(faces)
-            cluster_of = dict(zip(faces, _cluster(self._tree, len(faces), threshold)))
+            cluster_of = dict(zip(faces, _cluster(self._tree, len(faces), threshold), strict=True))
         photos_of: dict[int, set[str]] = {}
         for (k, _), c in cluster_of.items():
             photos_of.setdefault(c, set()).add(k)

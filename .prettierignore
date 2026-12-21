@@ -1,0 +1,6 @@
+.venv/
+samples/
+.images-organizer/
+TRACKER*
+notes/
+.claude/
