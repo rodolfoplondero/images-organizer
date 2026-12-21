@@ -11,23 +11,16 @@ from tkinter import filedialog, messagebox, ttk
 
 from PIL import ImageTk
 
-from .core import (
-    DEFAULT_THRESHOLD,
-    NO_FACE,
-    OTHERS,
-    Assignment,
-    Group,
-    InsightFaceDetector,
-    Library,
-    PlanResult,
-    sanitize_name,
-)
+from .core import DEFAULT_THRESHOLD, InsightFaceDetector, Library, PlanResult, Proposal
 
-THUMB = 112
-PHOTO_THUMB = 180
-COLUMNS = 6
-# Slider 0..100 ("rigor"): higher rigor = smaller distance threshold = more, smaller groups.
+THUMB = 150
+# Slider 0..100 ("rigor"): higher rigor = smaller distance threshold = more people told apart.
 T_MAX, T_MIN = 0.75, 0.35
+SELECTED, DROP, IDLE = "#1a73e8", "#f29900", "#ddd"
+HINT = (
+    "Ordem sugerida: cada foto seguida da mais parecida (pessoas, posição dos rostos e imagem). "
+    "Clique para marcar (Ctrl ou Shift para várias) e arraste para outra posição. Duplo clique abre a foto."
+)
 
 
 def rigor_to_threshold(rigor: float) -> float:
@@ -49,21 +42,19 @@ class ThumbLoader:
         threading.Thread(target=self._work, daemon=True).start()
         self._poll()
 
-    def request(self, lib: Library, key: str, face: int | None, size: int, callback, whole: bool = False) -> None:
-        """whole=False: face crop; whole=True: full photo with the face boxed."""
-        self.jobs.put((self.generation, lib, key, face, size, callback, whole))
+    def request(self, lib: Library, key: str, marks: list, size: int, callback) -> None:
+        self.jobs.put((self.generation, lib, key, list(marks), size, callback))
 
     def cancel_all(self) -> None:
         self.generation += 1
 
     def _work(self) -> None:
         while True:
-            gen, lib, key, face, size, callback, whole = self.jobs.get()
+            gen, lib, key, marks, size, callback = self.jobs.get()
             if gen != self.generation:
                 continue
             try:
-                make = lib.photo_thumbnail if whole else lib.face_thumbnail
-                img = make(key, face, size)
+                img = lib.photo_thumbnail(key, marks, size)
             except Exception:
                 continue
             self.done.put((gen, img, callback))
@@ -105,27 +96,51 @@ class ScrollFrame(ttk.Frame):
         self.canvas.yview_moveto(0)
 
 
+class Cell:
+    """One photo in the grid: number, thumbnail, file name."""
+
+    def __init__(self, app: "App", key: str):
+        self.key = key
+        self.frame = tk.Frame(app.gallery.inner, padx=4, pady=4, highlightthickness=3, highlightbackground=IDLE)
+        self.number = ttk.Label(self.frame, font=("Segoe UI", 9, "bold"))
+        self.number.pack()
+        self.pic = tk.Label(self.frame, image=app._blank(app.thumb), bg="#eee", cursor="hand2")
+        self.pic.pack()
+        name = app.lib.photos[key].original
+        short = name if len(name) <= 24 else name[:21] + "…"
+        ttk.Label(self.frame, text=short, foreground="#444").pack()
+        for w in (self.frame, self.pic, self.number):
+            w.cell = self  # lets the drop find the cell under the pointer
+            w.bind("<ButtonPress-1>", lambda e: app._press(self, e))
+            w.bind("<B1-Motion>", app._motion)
+            w.bind("<ButtonRelease-1>", app._release)
+            w.bind("<Double-Button-1>", lambda e: app._open_photo(app.lib.photos[self.key].current))
+
+
 class App:
     def __init__(self, root: tk.Tk, folder: str | None = None):
         self.root = root
         self.lib: Library | None = None
         self.detector = InsightFaceDetector()
-        self.assignment: dict[str, Assignment] = {}
-        self.name_vars: dict[str, tk.StringVar] = {}
+        self.proposal: Proposal | None = None
+        self.keys: list[str] = []  # order shown on screen
+        self.cells: dict[str, Cell] = {}
+        self.selected: set[str] = set()
+        self.anchor: str | None = None  # last clicked photo, for Shift+click ranges
+        self.drag: dict | None = None
+        self.drop_cell: Cell | None = None
+        self.columns = 0
         self.images: list[ImageTk.PhotoImage] = []  # keep references alive
         self.worker: threading.Thread | None = None
         self.stop_flag = threading.Event()
         self.events: queue.Queue = queue.Queue()
         self.thumbs = ThumbLoader(root)
         self.blanks: dict[int, tk.PhotoImage] = {}
-        self.selected: dict[str, tk.BooleanVar] = {}  # group label -> checked
-        self.groups_by_label: dict[str, Group] = {}
 
-        root.title("Organizar Fotos por Pessoa")
+        root.title("Organizar Fotos")
         self.k = max(1.0, root.winfo_fpixels("1i") / 96.0)  # screen scale factor
         self.thumb = int(THUMB * self.k)
-        self.photo_thumb = int(PHOTO_THUMB * self.k)
-        root.geometry(f"{int(1100 * self.k)}x{int(740 * self.k)}")
+        root.geometry(f"{int(1180 * self.k)}x{int(780 * self.k)}")
         root.minsize(int(760 * self.k), int(480 * self.k))
         self._build()
         self._set_busy(False)
@@ -153,61 +168,49 @@ class App:
         ttk.Label(bar, text="Rigor:").pack(side="left")
         ttk.Label(bar, text="junta mais", foreground="#666").pack(side="left", padx=(6, 2))
         self.rigor = tk.DoubleVar(value=threshold_to_rigor(DEFAULT_THRESHOLD))
-        self.scale = ttk.Scale(bar, from_=0, to=100, variable=self.rigor, length=220)
+        self.scale = ttk.Scale(bar, from_=0, to=100, variable=self.rigor, length=180)
         self.scale.pack(side="left")
         self.scale.bind("<ButtonRelease-1>", lambda e: self._regroup())
-        ttk.Label(bar, text="separa mais", foreground="#666").pack(side="left", padx=(2, 16))
+        ttk.Label(bar, text="separa mais", foreground="#666").pack(side="left", padx=(2, 12))
+        self.btn_reset = ttk.Button(bar, text="Refazer sugestão", command=self._reset_order)
+        self.btn_reset.pack(side="left", padx=2)
         self.btn_simulate = ttk.Button(bar, text="Simular", command=self._simulate)
-        self.btn_simulate.pack(side="left", padx=2)
+        self.btn_simulate.pack(side="left", padx=(12, 2))
         self.btn_apply = ttk.Button(bar, text="Aplicar", command=self._apply)
         self.btn_apply.pack(side="left", padx=2)
         self.btn_undo = ttk.Button(bar, text="Desfazer última ação", command=self._undo)
-        self.btn_undo.pack(side="left", padx=(16, 2))
+        self.btn_undo.pack(side="left", padx=(12, 2))
         self.btn_restore = ttk.Button(bar, text="Restaurar nomes originais", command=self._restore)
         self.btn_restore.pack(side="left", padx=2)
 
-        status = ttk.Frame(self.root, padding=(8, 0, 8, 6))
+        status = ttk.Frame(self.root, padding=(8, 0, 8, 4))
         status.pack(fill="x")
         self.status_var = tk.StringVar(value="Escolha a pasta das fotos e clique em Analisar.")
         ttk.Label(status, textvariable=self.status_var, anchor="w").pack(side="left", fill="x", expand=True)
         self.progress = ttk.Progressbar(status, length=220, mode="determinate")
         self.progress.pack(side="right")
-
-        sel = ttk.Frame(self.root, padding=(8, 0, 8, 4))
-        sel.pack(fill="x")
-        self.btn_merge = ttk.Button(sel, text="Juntar selecionados", command=self._merge_selected)
-        self.btn_merge.pack(side="left")
-        hint = (
-            "Marque 2+ grupos da mesma pessoa e clique em Juntar. Em Ver fotos, tire ou mova fotos erradas. "
-            "Dê nomes e clique em Aplicar. Juntar e nomes ficam fixos quando você mexe no rigor."
-        )
-        ttk.Label(sel, text=hint, foreground="#555", padding=(10, 0, 0, 0), wraplength=int(900 * self.k)).pack(
-            side="left", fill="x", expand=True
+        ttk.Label(self.root, text=HINT, foreground="#555", padding=(8, 0, 8, 6), wraplength=int(1100 * self.k)).pack(
+            fill="x"
         )
         self.gallery = ScrollFrame(self.root, padding=(8, 0, 8, 8))
         self.gallery.pack(fill="both", expand=True)
+        self.gallery.canvas.bind("<Configure>", lambda e: self._layout(), add="+")
 
     def _set_busy(self, busy: bool) -> None:
         has_lib = self.lib is not None
-        ready = has_lib and not busy and bool(self.assignment)
+        ready = has_lib and not busy and bool(self.keys)
         self.btn_choose.state(["disabled"] if busy else ["!disabled"])
         self.btn_analyze.configure(text="Parar" if busy else "Analisar")
         self.btn_analyze.state(["!disabled"] if has_lib else ["disabled"])
         for b in (self.btn_simulate, self.btn_apply):
             b.state(["!disabled"] if ready else ["disabled"])
+        manual = ready and self.lib.order is not None
+        self.btn_reset.state(["!disabled"] if manual else ["disabled"])
         can_undo = has_lib and not busy and self.lib.can_undo()
         self.btn_undo.state(["!disabled"] if can_undo else ["disabled"])
         renamed = has_lib and not busy and any(p.current != p.original for p in self.lib.photos.values())
         self.btn_restore.state(["!disabled"] if renamed else ["disabled"])
         self.scale.state(["disabled"] if busy or not ready else ["!disabled"])
-        self._update_merge_button(ready)
-
-    def _update_merge_button(self, ready: bool | None = None) -> None:
-        if ready is None:
-            ready = self.lib is not None and bool(self.assignment) and not (self.worker and self.worker.is_alive())
-        n = sum(1 for v in self.selected.values() if v.get())
-        self.btn_merge.configure(text=f"Juntar selecionados ({n})" if n else "Juntar selecionados")
-        self.btn_merge.state(["!disabled"] if ready and n >= 2 else ["disabled"])
 
     # ------------------------------------------------------------------ folder
 
@@ -223,7 +226,9 @@ class App:
             messagebox.showerror("Erro", f"Não consegui abrir a pasta:\n{exc}")
             return
         self.folder_var.set(os.path.normpath(folder))
-        self.assignment = {}
+        self.proposal = None
+        self.keys = []
+        self.cells = {}
         self.thumbs.cancel_all()
         self.gallery.clear()
         self.status_var.set(f"{len(self.lib.image_files())} fotos na pasta. Clique em Analisar.")
@@ -252,7 +257,7 @@ class App:
             if lib.pending_analysis():
                 self.events.put(("status", "Carregando o modelo de rostos (na 1ª vez baixa ~300 MB)…"))
                 self.detector.load()
-                lib.analyze(self.detector, progress, self.stop_flag.is_set)
+            lib.analyze(self.detector, progress, self.stop_flag.is_set)
             self.events.put(("analysis_done",))
         except Exception as exc:
             self.events.put(("error", str(exc)))
@@ -282,7 +287,7 @@ class App:
         lib = self.lib
         missing = len(lib.pending_analysis())
         self._regroup(refresh_status=False)
-        parts = [f"{len(lib.photos)} fotos analisadas"]
+        parts = [f"{len(self.keys)} fotos em ordem"]
         if missing:
             parts.append(f"{missing} ainda não analisadas (clique em Analisar para continuar)")
         if lib.duplicates:
@@ -290,163 +295,159 @@ class App:
         self.status_var.set(" · ".join(parts) + ".")
         self._set_busy(False)
 
-    # ------------------------------------------------------------------ groups
+    # ------------------------------------------------------------------- grid
 
     def _regroup(self, refresh_status: bool = True) -> None:
         if not self.lib:
             return
         threshold = rigor_to_threshold(self.rigor.get())
-        self.assignment = self.lib.propose(threshold)
-        self._render_groups()
+        self.proposal = self.lib.propose(threshold)
+        self.keys = list(self.proposal.keys)
+        self.selected &= set(self.keys)
+        self._render()
         if refresh_status:
-            groups = sum(1 for g in self.lib.groups(self.assignment) if g.label not in (NO_FACE, OTHERS))
-            self.status_var.set(f"{groups} pessoas encontradas (limiar {threshold:.2f}).")
+            people = {n for m in self.proposal.marks.values() for _, n in m}
+            kind = "ajustada por você" if self.proposal.manual else "sugerida"
+            self.status_var.set(f"{len(self.keys)} fotos, ordem {kind}; {len(people)} pessoas reconhecidas.")
         self._set_busy(False)
 
-    def _render_groups(self) -> None:
-        typed = {label: var.get() for label, var in self.name_vars.items()}
+    def _render(self) -> None:
         self.thumbs.cancel_all()
         self.gallery.clear()
         self.images.clear()
-        self.name_vars = {}
-        self.selected = {}
-        groups = self.lib.groups(self.assignment)
-        self.groups_by_label = {g.label: g for g in groups}
-        for idx, group in enumerate(groups):
-            self._group_card(group, idx, typed.get(group.label, ""))
-        self._update_merge_button()
+        self.cells = {}
+        self.columns = 0
+        for key in self.keys:
+            cell = Cell(self, key)
+            self.cells[key] = cell
 
-    def _group_card(self, group: Group, idx: int, typed: str) -> None:
-        card = tk.Frame(self.gallery.inner, padx=6, pady=6, highlightthickness=2, highlightbackground="#ccc")
-        card.grid(row=idx // COLUMNS, column=idx % COLUMNS, padx=4, pady=4, sticky="n")
-        pic = tk.Label(card, image=self._blank(self.thumb), bg="#ddd", cursor="hand2")
-        pic.pack()
-        person = group.label not in (NO_FACE, OTHERS)
-        if person:
-            var = tk.BooleanVar(value=False)
-            self.selected[group.label] = var
+            def show(photo, label=cell.pic):
+                self.images.append(photo)
+                label.configure(image=photo)
 
-            def changed(*_):
-                card.configure(highlightbackground="#1a73e8" if var.get() else "#ccc")
-                self._update_merge_button()
+            self.thumbs.request(self.lib, key, self.proposal.marks.get(key, []), self.thumb, show)
+        self._layout(force=True)
 
-            var.trace_add("write", changed)
-            pic.bind("<Button-1>", lambda e: var.set(not var.get()))
-        if group.rep:
-            key, face = group.rep
-        else:
-            key, face = group.keys[0], None
-
-        def show(photo, label=pic):
-            self.images.append(photo)
-            label.configure(image=photo)
-
-        self.thumbs.request(self.lib, key, face, self.thumb, show)
-        title = {NO_FACE: "Sem rosto", OTHERS: "Outros (rostos únicos)"}.get(group.label, group.label)
-        ttk.Label(card, text=title, font=("Segoe UI", 9, "bold"), wraplength=self.thumb + 20).pack(pady=(4, 0))
-        ttk.Label(card, text=f"{group.count} foto{'s' if group.count != 1 else ''}").pack()
-        if person:
-            name = tk.StringVar(value=typed)
-            self.name_vars[group.label] = name
-            ttk.Entry(card, textvariable=name, width=16).pack(pady=2)
-            ttk.Checkbutton(card, text="Selecionar", variable=self.selected[group.label]).pack()
-        ttk.Button(card, text="Ver fotos", command=lambda g=group: self._show_photos(g)).pack(pady=(2, 0))
-
-    def _merge_selected(self) -> None:
-        labels = [l for l, v in self.selected.items() if v.get()]
-        if len(labels) < 2:
+    def _layout(self, force: bool = False) -> None:
+        """Place cells in reading order; called after a drop or when the window resizes."""
+        if not self.cells:
             return
-        keys = [k for l in labels for k in self.groups_by_label[l].keys]
-        self.lib.link(keys)
-        self._regroup(refresh_status=False)
-        self.status_var.set(f"{len(labels)} grupos juntados. Clique em Aplicar para renomear os arquivos.")
+        width = self.gallery.canvas.winfo_width()
+        cols = max(1, width // (self.thumb + int(22 * self.k)))
+        if cols == self.columns and not force:
+            return
+        self.columns = cols
+        digits = max(4, len(str(len(self.keys))))
+        for i, key in enumerate(self.keys):
+            cell = self.cells[key]
+            cell.frame.grid(row=i // cols, column=i % cols, padx=3, pady=3, sticky="n")
+            cell.number.configure(text=f"{i + 1:0{digits}d}")
+            cell.frame.configure(highlightbackground=SELECTED if key in self.selected else IDLE)
+
+    # ------------------------------------------------------- select and drag
+
+    def _press(self, cell: Cell, event) -> None:
+        ctrl = bool(event.state & 0x0004)
+        shift = bool(event.state & 0x0001)
+        if shift and self.anchor in self.cells:
+            a, b = sorted((self.keys.index(self.anchor), self.keys.index(cell.key)))
+            self.selected |= set(self.keys[a : b + 1])
+        elif ctrl:
+            self.selected ^= {cell.key}
+            self.anchor = cell.key
+        elif cell.key not in self.selected:
+            self.selected = {cell.key}
+            self.anchor = cell.key
+        self.drag = {"cell": cell, "x": event.x_root, "y": event.y_root, "moving": False, "plain": not (ctrl or shift)}
+        self._paint_selection()
+
+    def _motion(self, event) -> None:
+        if not self.drag or not self.selected:
+            return
+        if not self.drag["moving"]:
+            if abs(event.x_root - self.drag["x"]) + abs(event.y_root - self.drag["y"]) < 8:
+                return
+            self.drag["moving"] = True
+            self.root.configure(cursor="fleur")
+            self._autoscroll()
+        self.drag["x"], self.drag["y"] = event.x_root, event.y_root
+        self._highlight_drop()
+
+    def _highlight_drop(self) -> None:
+        target = self._cell_at(self.drag["x"], self.drag["y"])
+        if target is not self.drop_cell:
+            if self.drop_cell and self.drop_cell.key in self.cells:
+                self.drop_cell.frame.configure(
+                    highlightbackground=SELECTED if self.drop_cell.key in self.selected else IDLE
+                )
+            self.drop_cell = target
+            if target:
+                target.frame.configure(highlightbackground=DROP)
+
+    def _release(self, event) -> None:
+        drag, self.drag = self.drag, None
+        self.root.configure(cursor="")
+        self.drop_cell = None
+        target = self._cell_at(event.x_root, event.y_root)
+        if not drag:
+            return
+        if not drag["moving"]:
+            if drag["plain"]:  # a plain click on an already selected photo selects only it
+                self.selected = {drag["cell"].key}
+                self.anchor = drag["cell"].key
+                self._paint_selection()
+            return
+        if target is None:
+            self._paint_selection()
+            return
+        after = event.x_root > target.frame.winfo_rootx() + target.frame.winfo_width() / 2
+        self._move_selected(target.key, after)
+
+    def _move_selected(self, target: str, after: bool) -> None:
+        moving = [k for k in self.keys if k in self.selected]
+        if target in self.selected:
+            self._paint_selection()
+            return
+        rest = [k for k in self.keys if k not in self.selected]
+        at = rest.index(target) + (1 if after else 0)
+        self.keys = rest[:at] + moving + rest[at:]
+        self.lib.set_order(self.keys)
+        self._layout(force=True)
+        self.status_var.set(
+            f"{len(moving)} foto(s) movidas para a posição {self.keys.index(moving[0]) + 1}. "
+            "Clique em Aplicar para renomear os arquivos."
+        )
+        self._set_busy(False)
+
+    def _paint_selection(self) -> None:
+        for key, cell in self.cells.items():
+            cell.frame.configure(highlightbackground=SELECTED if key in self.selected else IDLE)
+
+    def _cell_at(self, x: int, y: int) -> Cell | None:
+        w = self.root.winfo_containing(x, y)
+        while w is not None and not hasattr(w, "cell"):
+            w = w.master
+        return getattr(w, "cell", None)
+
+    def _autoscroll(self) -> None:
+        """While dragging, scroll when the pointer is near the top or bottom edge."""
+        if not self.drag or not self.drag["moving"]:
+            return
+        canvas = self.gallery.canvas
+        y = self.drag["y"] - canvas.winfo_rooty()
+        edge = int(50 * self.k)
+        if y < edge:
+            canvas.yview_scroll(-1, "units")
+        elif y > canvas.winfo_height() - edge:
+            canvas.yview_scroll(1, "units")
+        self.root.update_idletasks()
+        self._highlight_drop()
+        self.root.after(60, self._autoscroll)
 
     def _blank(self, size: int) -> tk.PhotoImage:
         if size not in self.blanks:
             self.blanks[size] = tk.PhotoImage(width=size, height=size)
         return self.blanks[size]
-
-    def _show_photos(self, group: Group) -> None:
-        """Faces of a group, to take wrong photos out or move them to another group."""
-        win = tk.Toplevel(self.root)
-        title = {NO_FACE: "Sem rosto", OTHERS: "Outros"}.get(group.label, group.label)
-        win.title(f"{title} · {group.count} fotos")
-        win.geometry(f"{int(1060 * self.k)}x{int(680 * self.k)}")
-        person = group.label not in (NO_FACE, OTHERS)
-
-        bar = ttk.Frame(win, padding=6)
-        bar.pack(side="bottom", fill="x")
-        checks: dict[str, tk.BooleanVar] = {}
-        count_var = tk.StringVar(value="Nenhuma foto marcada. Clique na foto para marcar; duplo clique abre. Azul = rosto que decidiu o grupo.")
-        ttk.Label(bar, textvariable=count_var).pack(side="left")
-        targets = [g.label for g in self.groups_by_label.values() if g.label not in (NO_FACE, OTHERS, group.label)]
-        target_var = tk.StringVar(value=targets[0] if targets else "")
-        btn_move = ttk.Button(bar, text="Mover", command=lambda: do_move())
-        btn_move.pack(side="right", padx=2)
-        combo = ttk.Combobox(bar, textvariable=target_var, values=targets, state="readonly", width=18)
-        combo.pack(side="right", padx=2)
-        ttk.Label(bar, text="Mover para:").pack(side="right", padx=(12, 2))
-        btn_out = ttk.Button(bar, text="Tirar do grupo", command=lambda: do_separate())
-        btn_out.pack(side="right", padx=2)
-
-        def marked() -> list[str]:
-            return [k for k, v in checks.items() if v.get()]
-
-        def refresh(*_):
-            n = len(marked())
-            count_var.set(f"{n} foto{'s' if n != 1 else ''} marcada{'s' if n != 1 else ''}." if n else
-                          "Nenhuma foto marcada. Clique na foto para marcar; duplo clique abre. Azul = rosto que decidiu o grupo.")
-            btn_out.state(["!disabled"] if n and person else ["disabled"])
-            btn_move.state(["!disabled"] if n and targets else ["disabled"])
-
-        def done(message: str) -> None:
-            win.destroy()
-            self._regroup(refresh_status=False)
-            self.status_var.set(message + " Clique em Aplicar para renomear os arquivos.")
-
-        def do_separate():
-            keys = marked()
-            self.lib.separate(keys, group.keys)
-            done(f"{len(keys)} foto(s) tiradas de {group.label}.")
-
-        def do_move():
-            keys = marked()
-            target = self.groups_by_label.get(target_var.get())
-            if not keys or target is None:
-                return
-            self.lib.move(keys, group.keys if person else keys, target.keys)
-            done(f"{len(keys)} foto(s) movidas para {target.label}.")
-
-        frame = ScrollFrame(win, padding=6)
-        frame.pack(fill="both", expand=True)
-        refs: list[ImageTk.PhotoImage] = []
-        win.refs = refs  # keep images alive with the window
-        cols = 5
-        for i, key in enumerate(group.keys):
-            var = tk.BooleanVar(value=False)
-            checks[key] = var
-            cell = tk.Frame(frame.inner, padx=4, pady=4, highlightthickness=2, highlightbackground="#eee")
-            cell.grid(row=i // cols, column=i % cols, sticky="n", padx=2, pady=2)
-            pic = tk.Label(cell, image=self._blank(self.photo_thumb), bg="#eee", cursor="hand2")
-            pic.pack()
-            photo = self.lib.photos[key]
-            ttk.Checkbutton(cell, text=photo.original, variable=var).pack()
-
-            def changed(*_, c=cell, v=var):
-                c.configure(highlightbackground="#1a73e8" if v.get() else "#eee")
-                refresh()
-
-            var.trace_add("write", changed)
-            pic.bind("<Button-1>", lambda e, v=var: v.set(not v.get()))
-            pic.bind("<Double-Button-1>", lambda e, p=photo: self._open_photo(p.current))
-
-            def show(img, label=pic):
-                refs.append(img)
-                label.configure(image=img)
-
-            face = self.assignment[key].face if key in self.assignment else None
-            self.thumbs.request(self.lib, key, face, self.photo_thumb, show, whole=True)
-        refresh()
 
     def _open_photo(self, name: str) -> None:
         try:
@@ -454,30 +455,21 @@ class App:
         except (OSError, AttributeError):
             pass
 
+    def _reset_order(self) -> None:
+        self.lib.reset_order()
+        self._regroup()
+
     # ----------------------------------------------------------------- rename
 
-    def _names(self) -> dict[str, str]:
-        out = {}
-        for label, var in self.name_vars.items():
-            name = sanitize_name(var.get())
-            if name and name != label:
-                out[label] = name
-        return out
-
-    def _make_plan(self) -> PlanResult | None:
-        try:
-            return self.lib.plan(self.assignment, self._names())
-        except ValueError as exc:
-            messagebox.showwarning("Nome inválido", f"{exc}\nEscolha outro nome.")
-            return None
+    def _make_plan(self) -> PlanResult:
+        width = max(4, len(str(len(self.keys))))
+        return self.lib.plan({k: f"{n:0{width}d}" for n, k in enumerate(self.keys, 1)})
 
     def _simulate(self) -> None:
         plan = self._make_plan()
-        if plan is None:
-            return
         win = tk.Toplevel(self.root)
         win.title("Simulação: nada foi renomeado")
-        win.geometry("820x520")
+        win.geometry(f"{int(820 * self.k)}x{int(520 * self.k)}")
         info = f"{len(plan.items)} arquivos seriam renomeados."
         if plan.conflicts:
             info += f" {len(plan.conflicts)} ficariam como estão por conflito de nome."
@@ -496,26 +488,24 @@ class App:
 
     def _apply(self) -> None:
         plan = self._make_plan()
-        if plan is None:
-            return
         if not plan.items:
-            messagebox.showinfo("Aplicar", "Nada para renomear: os nomes já estão assim.")
+            messagebox.showinfo("Aplicar", "Nada para renomear: os nomes já estão nessa ordem.")
             return
         msg = f"Renomear {len(plan.items)} arquivos na pasta?\nVocê pode desfazer depois."
         if plan.conflicts:
             msg += f"\n{len(plan.conflicts)} arquivos ficam como estão por conflito de nome."
         if not messagebox.askyesno("Aplicar", msg):
             return
-        self._run_rename(lambda: self.lib.apply(plan, self.assignment), clear_names=True)
+        keys = list(self.keys)
+        self._run_rename(lambda: self.lib.apply(plan, order=keys))
 
     def _undo(self) -> None:
-        last = next((b for b in reversed(self.lib.history) if b.get("status") == "done"), None)
-        if last and last.get("type") == "constraints":
+        if self.lib.last_step_is_order():
             self.lib.undo()
             self._regroup(refresh_status=False)
-            self.status_var.set("Última correção (juntar/tirar/mover) desfeita.")
+            self.status_var.set("Última mudança de ordem desfeita.")
             return
-        self._run_rename(self.lib.undo, clear_names=True)
+        self._run_rename(self.lib.undo)
 
     def _restore(self) -> None:
         plan = self.lib.restore_plan()
@@ -524,9 +514,9 @@ class App:
         msg = f"Voltar {len(plan.items)} arquivos ao nome original?\nVocê pode desfazer depois."
         if not messagebox.askyesno("Restaurar nomes originais", msg):
             return
-        self._run_rename(lambda: self.lib.apply(plan), clear_names=True)
+        self._run_rename(lambda: self.lib.apply(plan))
 
-    def _run_rename(self, action, clear_names: bool) -> None:
+    def _run_rename(self, action) -> None:
         self.thumbs.cancel_all()
         self.root.configure(cursor="watch")
         self.root.update_idletasks()
@@ -542,8 +532,6 @@ class App:
             count = None
         finally:
             self.root.configure(cursor="")
-        if clear_names:
-            self.name_vars = {}
         self._regroup(refresh_status=False)
         if count is not None:
             self.status_var.set(f"{count} arquivos renomeados.")

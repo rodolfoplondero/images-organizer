@@ -1,19 +1,20 @@
 # Images Organizer
 
-Organiza fotos por pessoa usando reconhecimento facial. Feito para pastas com centenas de fotos de um evento (aniversário, festa) tiradas sem ordem.
+Sugere uma ordem para as fotos usando reconhecimento facial. Feito para pastas com centenas de fotos de um evento (aniversário, festa) tiradas sem ordem, muitas vezes várias vezes na mesma pose.
 
-As fotos **não são copiadas nem movidas**. Cada uma é só renomeada no lugar, com o nome do grupo na frente:
+As fotos **não são copiadas nem movidas**. Cada uma é só renomeada no lugar, com um número de sequência na frente:
 
 ```
-IMG_1234.jpg  →  pessoa_01__IMG_1234.jpg  →  Maria__IMG_1234.jpg
+IMG_1234.jpg  →  0001__IMG_1234.jpg
 ```
 
-Ordenando a pasta por nome, as fotos de cada pessoa ficam juntas. Grupos especiais:
+A ordem é uma corrente: cada foto é seguida da mais parecida com ela. As fotos repetidas de uma pose ficam coladas, e fotos parecidas vêm em seguida. "Parecida" junta três coisas:
 
-- `sem_rosto__` fotos sem nenhum rosto (bolo, decoração)
-- `outros__` fotos em que só aparecem rostos que não se repetem em outras fotos
+- **Pessoas:** quem está na foto. Pesa mais que as outras duas. Rostos de fundo (menores que 1/3 do maior rosto) e pessoas que aparecem numa foto só não contam.
+- **Pose:** onde está o rosto de cada pessoa no quadro, e o tamanho.
+- **Imagem:** cores e formas gerais da foto.
 
-Numa foto com várias pessoas, ela fica no grupo do maior rosto que pertence a um grupo.
+No fim vêm as fotos só com rostos desconhecidos, depois as sem rosto (bolo, decoração).
 
 ## Instalação (uma vez)
 
@@ -26,19 +27,13 @@ Requer Windows e [Python 3.12](https://www.python.org/downloads/) (o InsightFace
 
 1. Abra `Organizar Fotos.bat`.
 2. **Escolher pasta…** e **Analisar**. Leva ~0,3 a 1 s por foto na CPU. Pode parar e continuar depois: o que já foi analisado fica salvo.
-3. Confira os grupos. Ajuste o **Rigor** se a mesma pessoa aparecer dividida (diminua) ou pessoas diferentes juntas (aumente). Reagrupar leva segundos.
-4. **Simular** mostra a lista de renomeações sem mexer em nada. **Aplicar** renomeia.
-5. Clique em **Ver fotos** para saber quem é cada grupo, escreva o nome no campo e clique em **Aplicar** de novo.
-   - Mesmo nome em dois grupos junta os grupos.
-   - Grupos com nome ficam travados quando você mexe no rigor; fotos novas parecidas entram neles.
-6. Corrija o que o reconhecimento errou:
-   - **Juntar:** marque 2 ou mais grupos da mesma pessoa (clique no rosto ou em *Selecionar*) e clique em **Juntar selecionados**.
-   - **Tirar do grupo:** em **Ver fotos** (fotos inteiras, com um retângulo azul no rosto que decidiu o grupo), clique nas fotos erradas e em **Tirar do grupo**. A foto vai para o grupo de outro rosto dela, ou para `outros`.
-   - **Mover para:** em **Ver fotos**, marque as fotos, escolha o grupo certo e clique em **Mover**. Funciona também para fotos de `outros`.
-   - Essas correções ficam salvas e o slider de rigor nunca as desfaz. Depois clique em **Aplicar** para renomear os arquivos.
-7. **Desfazer última ação** volta um passo (renomeação ou correção). **Restaurar nomes originais** volta tudo ao nome de origem (e também pode ser desfeito).
+3. Ao terminar, a janela mostra todas as fotos numeradas na ordem sugerida. Cada pessoa reconhecida tem um retângulo azul com P1, P2…
+4. Ajuste o que quiser: clique para marcar (Ctrl ou Shift para várias) e arraste para outra posição. A ordem ajustada fica salva; **Refazer sugestão** descarta os ajustes.
+5. O **Rigor** muda quando duas fotos contam como a mesma pessoa: diminua se a mesma pessoa for vista como duas, aumente se pessoas diferentes forem vistas como uma. Ele não mexe numa ordem que você ajustou nem numa ordem já aplicada; para recalcular, use **Refazer sugestão**.
+6. **Simular** mostra a lista de renomeações sem mexer em nada. **Aplicar** renomeia na ordem da tela.
+7. **Desfazer última ação** volta um passo (renomeação ou mudança de ordem). **Restaurar nomes originais** volta tudo ao nome de origem (e também pode ser desfeito).
 
-Fotos novas adicionadas à pasta depois são analisadas no próximo **Analisar**.
+Fotos novas adicionadas depois são analisadas no próximo **Analisar** e entram ao lado da foto mais parecida; **Aplicar** de novo renumera a pasta inteira. Pastas organizadas pela versão antiga (`pessoa_01__…`) passam para a sequência no próximo **Aplicar**; as correções antigas (juntar/tirar grupos) não valem mais.
 
 ## Formatos e escopo
 
@@ -48,8 +43,9 @@ JPG, PNG, HEIC/HEIF (iPhone), WEBP e BMP. Só a pasta escolhida, sem subpastas. 
 
 Na pasta oculta `.images-organizer/` dentro da pasta das fotos:
 
-- `state.json` nome original e atual de cada foto (identificada pelo hash do conteúdo) e o histórico para desfazer
+- `state.json` nome original e atual de cada foto (identificada pelo hash do conteúdo) tamanho e data da foto, a ordem ajustada e o histórico para desfazer
 - `faces.npz` vetores dos rostos (cache, evita analisar de novo)
+- `looks.npz` resumo minúsculo de cada imagem, usado para comparar poses
 - `thumbs/` miniaturas da janela
 
 Apagar essa pasta não afeta as fotos, mas perde o histórico de desfazer e o cache.
