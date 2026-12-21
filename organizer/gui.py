@@ -24,7 +24,7 @@ from .core import (
 )
 
 THUMB = 112
-PHOTO_THUMB = 150
+PHOTO_THUMB = 180
 COLUMNS = 6
 # Slider 0..100 ("rigor"): higher rigor = smaller distance threshold = more, smaller groups.
 T_MAX, T_MIN = 0.75, 0.35
@@ -49,19 +49,21 @@ class ThumbLoader:
         threading.Thread(target=self._work, daemon=True).start()
         self._poll()
 
-    def request(self, lib: Library, key: str, face: int | None, size: int, callback) -> None:
-        self.jobs.put((self.generation, lib, key, face, size, callback))
+    def request(self, lib: Library, key: str, face: int | None, size: int, callback, whole: bool = False) -> None:
+        """whole=False: face crop; whole=True: full photo with the face boxed."""
+        self.jobs.put((self.generation, lib, key, face, size, callback, whole))
 
     def cancel_all(self) -> None:
         self.generation += 1
 
     def _work(self) -> None:
         while True:
-            gen, lib, key, face, size, callback = self.jobs.get()
+            gen, lib, key, face, size, callback, whole = self.jobs.get()
             if gen != self.generation:
                 continue
             try:
-                img = lib.face_thumbnail(key, face, size)
+                make = lib.photo_thumbnail if whole else lib.face_thumbnail
+                img = make(key, face, size)
             except Exception:
                 continue
             self.done.put((gen, img, callback))
@@ -369,13 +371,13 @@ class App:
         win = tk.Toplevel(self.root)
         title = {NO_FACE: "Sem rosto", OTHERS: "Outros"}.get(group.label, group.label)
         win.title(f"{title} · {group.count} fotos")
-        win.geometry(f"{int(900 * self.k)}x{int(640 * self.k)}")
+        win.geometry(f"{int(1060 * self.k)}x{int(680 * self.k)}")
         person = group.label not in (NO_FACE, OTHERS)
 
         bar = ttk.Frame(win, padding=6)
         bar.pack(side="bottom", fill="x")
         checks: dict[str, tk.BooleanVar] = {}
-        count_var = tk.StringVar(value="Nenhuma foto marcada. Clique no rosto para marcar; duplo clique abre a foto.")
+        count_var = tk.StringVar(value="Nenhuma foto marcada. Clique na foto para marcar; duplo clique abre. Azul = rosto que decidiu o grupo.")
         ttk.Label(bar, textvariable=count_var).pack(side="left")
         targets = [g.label for g in self.groups_by_label.values() if g.label not in (NO_FACE, OTHERS, group.label)]
         target_var = tk.StringVar(value=targets[0] if targets else "")
@@ -393,7 +395,7 @@ class App:
         def refresh(*_):
             n = len(marked())
             count_var.set(f"{n} foto{'s' if n != 1 else ''} marcada{'s' if n != 1 else ''}." if n else
-                          "Nenhuma foto marcada. Clique no rosto para marcar; duplo clique abre a foto.")
+                          "Nenhuma foto marcada. Clique na foto para marcar; duplo clique abre. Azul = rosto que decidiu o grupo.")
             btn_out.state(["!disabled"] if n and person else ["disabled"])
             btn_move.state(["!disabled"] if n and targets else ["disabled"])
 
@@ -443,7 +445,7 @@ class App:
                 label.configure(image=img)
 
             face = self.assignment[key].face if key in self.assignment else None
-            self.thumbs.request(self.lib, key, face, self.photo_thumb, show)
+            self.thumbs.request(self.lib, key, face, self.photo_thumb, show, whole=True)
         refresh()
 
     def _open_photo(self, name: str) -> None:

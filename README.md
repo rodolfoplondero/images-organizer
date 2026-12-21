@@ -33,7 +33,7 @@ Requer Windows e [Python 3.12](https://www.python.org/downloads/) (o InsightFace
    - Grupos com nome ficam travados quando você mexe no rigor; fotos novas parecidas entram neles.
 6. Corrija o que o reconhecimento errou:
    - **Juntar:** marque 2 ou mais grupos da mesma pessoa (clique no rosto ou em *Selecionar*) e clique em **Juntar selecionados**.
-   - **Tirar do grupo:** em **Ver fotos**, clique nos rostos errados e em **Tirar do grupo**. A foto vai para o grupo de outro rosto dela, ou para `outros`.
+   - **Tirar do grupo:** em **Ver fotos** (fotos inteiras, com um retângulo azul no rosto que decidiu o grupo), clique nas fotos erradas e em **Tirar do grupo**. A foto vai para o grupo de outro rosto dela, ou para `outros`.
    - **Mover para:** em **Ver fotos**, marque as fotos, escolha o grupo certo e clique em **Mover**. Funciona também para fotos de `outros`.
    - Essas correções ficam salvas e o slider de rigor nunca as desfaz. Depois clique em **Aplicar** para renomear os arquivos.
 7. **Desfazer última ação** volta um passo (renomeação ou correção). **Restaurar nomes originais** volta tudo ao nome de origem (e também pode ser desfeito).

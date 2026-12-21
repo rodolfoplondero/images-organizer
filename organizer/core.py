@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Callable
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageOps
 
 try:
     import pillow_heif
@@ -759,6 +759,32 @@ class Library:
         self.thumbs_dir.mkdir(parents=True, exist_ok=True)
         img.save(cache, "JPEG", quality=85)
         return img
+
+    def photo_thumbnail(self, key: str, face: int | None, size: int = 180) -> Image.Image:
+        """Whole photo, shrunk to fit ``size``, with a box around the face that decided its group."""
+        photo = self.photos[key]
+        cache = self.thumbs_dir / f"{key}_photo{face if face is not None else ''}_{size}.jpg"
+        if cache.exists():
+            with Image.open(cache) as img:
+                return img.copy()
+        img = _contain(load_image(self.folder / photo.current), size)
+        if face is not None and photo.faces:
+            full = load_image_size(self.folder / photo.current)
+            scale = img.width / full[0]
+            x1, y1, x2, y2 = (v * scale for v in photo.faces[face].bbox)
+            width = max(2, size // 60)
+            ImageDraw.Draw(img).rectangle((x1, y1, x2, y2), outline=(26, 115, 232), width=width)
+        self.thumbs_dir.mkdir(parents=True, exist_ok=True)
+        img.save(cache, "JPEG", quality=85)
+        return img
+
+
+def load_image_size(path: Path) -> tuple[int, int]:
+    """Size of an image after its EXIF orientation is applied, without decoding it."""
+    with Image.open(path) as img:
+        w, h = img.size
+        orientation = img.getexif().get(0x0112, 1)
+    return (h, w) if orientation in (5, 6, 7, 8) else (w, h)
 
 
 def _contain(img: Image.Image, size: int) -> Image.Image:
