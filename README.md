@@ -14,7 +14,7 @@ A ordem é uma corrente: cada foto é seguida da mais parecida com ela. As fotos
 - **Pose:** onde está o rosto de cada pessoa no quadro, e o tamanho.
 - **Imagem:** cores e formas gerais da foto.
 
-No fim vêm as fotos só com rostos desconhecidos, depois as sem rosto (bolo, decoração).
+Fotos quase iguais (a mesma pose tirada em sequência) ficam juntas mesmo quando um rosto não foi encontrado numa delas. Uma foto sem pessoa reconhecida (rosto virado, olhando para baixo) entra logo depois da foto quase igual a ela. As que não se parecem com nenhuma vêm no fim: primeiro as só com rostos desconhecidos, depois as sem rosto (bolo, decoração).
 
 ## Instalação (uma vez)
 
@@ -29,9 +29,10 @@ Requer Windows e [Python 3.12](https://www.python.org/downloads/) (o InsightFace
 2. **Escolher pasta…** e **Analisar**. Leva ~0,3 a 1 s por foto na CPU. Pode parar e continuar depois: o que já foi analisado fica salvo.
 3. Ao terminar, a janela mostra todas as fotos numeradas na ordem sugerida. Cada pessoa reconhecida tem um retângulo azul com P1, P2…
 4. Ajuste o que quiser: clique para marcar (Ctrl ou Shift para várias) e arraste para outra posição. A ordem ajustada fica salva; **Refazer sugestão** descarta os ajustes.
-5. O **Rigor** muda quando duas fotos contam como a mesma pessoa: diminua se a mesma pessoa for vista como duas, aumente se pessoas diferentes forem vistas como uma. Ele não mexe numa ordem que você ajustou nem numa ordem já aplicada; para recalcular, use **Refazer sugestão**.
-6. **Simular** mostra a lista de renomeações sem mexer em nada. **Aplicar** renomeia na ordem da tela.
-7. **Desfazer última ação** volta um passo (renomeação ou mudança de ordem). **Restaurar nomes originais** volta tudo ao nome de origem (e também pode ser desfeito).
+5. O **Rigor** muda quando duas fotos contam como a mesma pessoa: diminua se a mesma pessoa for vista como duas, aumente se pessoas diferentes forem vistas como uma. Ele não mexe numa ordem que você ajustou nem numa ordem já aplicada; para recalcular, use **Refazer sugestão** (isso descarta as fotos que você arrastou).
+6. No menu **Exibir > Por rosto**, a lista de pessoas aparece à esquerda; clique numa para ver só as fotos dela (o número continua sendo a posição na ordem). **Exibir > Ordem sugerida** volta à lista completa, onde dá para arrastar. Atalhos: Ctrl+1 e Ctrl+2.
+7. **Simular** mostra a lista de renomeações sem mexer em nada. **Aplicar** renomeia na ordem da tela.
+8. **Desfazer última ação** volta um passo (renomeação ou mudança de ordem). **Restaurar nomes originais** volta tudo ao nome de origem (e também pode ser desfeito).
 
 Fotos novas adicionadas depois são analisadas no próximo **Analisar** e entram ao lado da foto mais parecida; **Aplicar** de novo renumera a pasta inteira. Pastas organizadas pela versão antiga (`pessoa_01__…`) passam para a sequência no próximo **Aplicar**; as correções antigas (juntar/tirar grupos) não valem mais.
 

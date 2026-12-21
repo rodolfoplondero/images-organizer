@@ -17,6 +17,10 @@ THUMB = 150
 # Slider 0..100 ("rigor"): higher rigor = smaller distance threshold = more people told apart.
 T_MAX, T_MIN = 0.75, 0.35
 SELECTED, DROP, IDLE = "#1a73e8", "#f29900", "#ddd"
+PERSON_HINT = (
+    "Fotos da pessoa escolhida à esquerda; o número é a posição na ordem. "
+    "Duplo clique abre a foto. Para mudar a ordem, volte para Exibir > Ordem sugerida."
+)
 HINT = (
     "Ordem sugerida: cada foto seguida da mais parecida (pessoas, posição dos rostos e imagem). "
     "Clique para marcar (Ctrl ou Shift para várias) e arraste para outra posição. Duplo clique abre a foto."
@@ -42,19 +46,23 @@ class ThumbLoader:
         threading.Thread(target=self._work, daemon=True).start()
         self._poll()
 
-    def request(self, lib: Library, key: str, marks: list, size: int, callback) -> None:
-        self.jobs.put((self.generation, lib, key, list(marks), size, callback))
+    def request(self, lib: Library, key: str, marks: list, size: int, callback, face: int | None = None) -> None:
+        """Whole photo with boxed people, or (face given) a square crop of that face."""
+        self.jobs.put((self.generation, lib, key, list(marks), size, callback, face))
 
     def cancel_all(self) -> None:
         self.generation += 1
 
     def _work(self) -> None:
         while True:
-            gen, lib, key, marks, size, callback = self.jobs.get()
+            gen, lib, key, marks, size, callback, face = self.jobs.get()
             if gen != self.generation:
                 continue
             try:
-                img = lib.photo_thumbnail(key, marks, size)
+                if face is None:
+                    img = lib.photo_thumbnail(key, marks, size)
+                else:
+                    img = lib.face_thumbnail(key, face, size)
             except Exception:
                 continue
             self.done.put((gen, img, callback))
@@ -136,6 +144,9 @@ class App:
         self.events: queue.Queue = queue.Queue()
         self.thumbs = ThumbLoader(root)
         self.blanks: dict[int, tk.PhotoImage] = {}
+        self.view = tk.StringVar(value="order")  # "order" or "person"
+        self.person: int | None = None  # person shown in the "person" view
+        self.person_cards: dict[int, tk.Frame] = {}
 
         root.title("Organizar Fotos")
         self.k = max(1.0, root.winfo_fpixels("1i") / 96.0)  # screen scale factor
@@ -189,12 +200,148 @@ class App:
         ttk.Label(status, textvariable=self.status_var, anchor="w").pack(side="left", fill="x", expand=True)
         self.progress = ttk.Progressbar(status, length=220, mode="determinate")
         self.progress.pack(side="right")
-        ttk.Label(self.root, text=HINT, foreground="#555", padding=(8, 0, 8, 6), wraplength=int(1100 * self.k)).pack(
-            fill="x"
+        self.hint = ttk.Label(
+            self.root, text=HINT, foreground="#555", padding=(8, 0, 8, 6), wraplength=int(1100 * self.k)
         )
-        self.gallery = ScrollFrame(self.root, padding=(8, 0, 8, 8))
-        self.gallery.pack(fill="both", expand=True)
+        self.hint.pack(fill="x")
+        body = ttk.Frame(self.root)
+        body.pack(fill="both", expand=True)
+        self.people_panel = ScrollFrame(body, padding=(8, 0, 0, 8))
+        self.people_panel.canvas.configure(width=int(150 * self.k))
+        self.gallery = ScrollFrame(body, padding=(8, 0, 8, 8))
+        self.gallery.pack(side="right", fill="both", expand=True)
+        self._build_menu()
         self.gallery.canvas.bind("<Configure>", lambda e: self._layout(), add="+")
+
+    def _build_menu(self) -> None:
+        menu = tk.Menu(self.root)
+        self.root.configure(menu=menu)
+        arquivo = tk.Menu(menu, tearoff=False)
+        arquivo.add_command(label="Escolher pasta…", command=self._idle(self._choose_folder), accelerator="Ctrl+O")
+        arquivo.add_command(label="Analisar", command=self._analyze_or_stop, accelerator="F5")
+        arquivo.add_separator()
+        arquivo.add_command(label="Sair", command=self.root.destroy)
+        menu.add_cascade(label="Arquivo", menu=arquivo)
+        editar = tk.Menu(menu, tearoff=False)
+        editar.add_command(label="Desfazer última ação", command=self._undo_if_possible, accelerator="Ctrl+Z")
+        editar.add_command(label="Refazer sugestão", command=self._reset_if_possible)
+        editar.add_separator()
+        editar.add_command(label="Simular", command=self._idle(self._simulate, need_keys=True))
+        editar.add_command(label="Aplicar", command=self._idle(self._apply, need_keys=True))
+        editar.add_command(label="Restaurar nomes originais", command=self._idle(self._restore))
+        menu.add_cascade(label="Editar", menu=editar)
+        exibir = tk.Menu(menu, tearoff=False)
+        exibir.add_radiobutton(
+            label="Ordem sugerida", variable=self.view, value="order", command=self._view_changed, accelerator="Ctrl+1"
+        )
+        exibir.add_radiobutton(
+            label="Por rosto", variable=self.view, value="person", command=self._view_changed, accelerator="Ctrl+2"
+        )
+        menu.add_cascade(label="Exibir", menu=exibir)
+        self.root.bind_all("<Control-o>", lambda e: self._idle(self._choose_folder)())
+        self.root.bind_all("<F5>", lambda e: self.lib and self._analyze_or_stop())
+        self.root.bind_all("<Control-z>", lambda e: self._undo_if_possible())
+        self.root.bind_all("<Control-Key-1>", lambda e: self._set_view("order"))
+        self.root.bind_all("<Control-Key-2>", lambda e: self._set_view("person"))
+
+    def _busy(self) -> bool:
+        return bool(self.worker and self.worker.is_alive())
+
+    def _idle(self, action, need_keys: bool = False):
+        """Menu command that does nothing while an analysis or rename is running."""
+
+        def run() -> None:
+            if self._busy() or (need_keys and not self.keys):
+                return
+            if action != self._choose_folder and not self.lib:
+                return
+            action()
+
+        return run
+
+    def _undo_if_possible(self) -> None:
+        if self.lib and not self._busy() and self.lib.can_undo():
+            self._undo()
+
+    def _reset_if_possible(self) -> None:
+        if self.lib and not self._busy() and self.lib.order is not None:
+            self._reset_order()
+
+    def _set_view(self, view: str) -> None:
+        self.view.set(view)
+        self._view_changed()
+
+    def _view_changed(self) -> None:
+        self.hint.configure(text=PERSON_HINT if self.view.get() == "person" else HINT)
+        if self.view.get() == "person":
+            self.people_panel.pack(side="left", fill="y", before=self.gallery)
+        else:
+            self.people_panel.pack_forget()
+        self._paint_people()
+        self._layout(force=True)
+        self.gallery.canvas.yview_moveto(0)
+        self._view_status()
+
+    def _view_status(self) -> None:
+        if not self.proposal:
+            return
+        if self.view.get() == "person" and self.person is not None:
+            n = len(self.proposal.by_person().get(self.person, []))
+            self.status_var.set(
+                f"P{self.person}: {n} foto{'s' if n != 1 else ''} (número = posição na ordem). "
+                "Para arrastar, volte para Exibir > Ordem sugerida."
+            )
+        elif self.view.get() == "order":
+            kind = "ajustada por você" if self.proposal.manual else "sugerida"
+            self.status_var.set(f"{len(self.keys)} fotos, ordem {kind}.")
+
+    def _render_people(self) -> None:
+        """Left panel of the "person" view: one card per recognized person."""
+        self.people_panel.clear()
+        self.person_cards = {}
+        groups = self.proposal.by_person() if self.proposal else {}
+        if self.person not in groups:
+            self.person = next(iter(groups), None)
+        size = int(72 * self.k)
+        for num, keys in groups.items():
+            # The largest face of this person is the clearest picture of them.
+            best = max(
+                ((k, i) for k in keys for i, n in self.proposal.marks[k] if n == num),
+                key=lambda ki: self.lib.photos[ki[0]].faces[ki[1]].side,
+            )
+            card = tk.Frame(self.people_panel.inner, padx=4, pady=4, highlightthickness=3, highlightbackground=IDLE)
+            card.pack(fill="x", pady=2)
+            pic = tk.Label(card, image=self._blank(size), bg="#eee", cursor="hand2")
+            pic.pack(side="left")
+            text = ttk.Label(card, text=f"P{num}\n{len(keys)} foto{'s' if len(keys) != 1 else ''}", padding=(6, 0))
+            text.pack(side="left")
+            for w in (card, pic, text):
+                w.bind("<Button-1>", lambda e, n=num: self._choose_person(n))
+            self.person_cards[num] = card
+
+            def show(photo, label=pic):
+                self.images.append(photo)
+                label.configure(image=photo)
+
+            self.thumbs.request(self.lib, best[0], [], size, show, face=best[1])
+        self._paint_people()
+
+    def _paint_people(self) -> None:
+        for num, card in self.person_cards.items():
+            card.configure(highlightbackground=SELECTED if num == self.person else IDLE)
+
+    def _choose_person(self, num: int) -> None:
+        self.person = num
+        self.selected = set()
+        self._paint_people()
+        self._layout(force=True)
+        self.gallery.canvas.yview_moveto(0)
+        self._view_status()
+
+    def _visible(self) -> list[str]:
+        if self.view.get() == "person" and self.proposal:
+            return self.proposal.by_person().get(self.person, [])
+        return self.keys
 
     def _set_busy(self, busy: bool) -> None:
         has_lib = self.lib is not None
@@ -306,9 +453,7 @@ class App:
         self.selected &= set(self.keys)
         self._render()
         if refresh_status:
-            people = {n for m in self.proposal.marks.values() for _, n in m}
-            kind = "ajustada por você" if self.proposal.manual else "sugerida"
-            self.status_var.set(f"{len(self.keys)} fotos, ordem {kind}; {len(people)} pessoas reconhecidas.")
+            self._view_status()
         self._set_busy(False)
 
     def _render(self) -> None:
@@ -326,6 +471,7 @@ class App:
                 label.configure(image=photo)
 
             self.thumbs.request(self.lib, key, self.proposal.marks.get(key, []), self.thumb, show)
+        self._render_people()
         self._layout(force=True)
 
     def _layout(self, force: bool = False) -> None:
@@ -338,10 +484,16 @@ class App:
             return
         self.columns = cols
         digits = max(4, len(str(len(self.keys))))
-        for i, key in enumerate(self.keys):
+        visible = self._visible()
+        shown = set(visible)
+        position = {k: i for i, k in enumerate(self.keys)}
+        for key, cell in self.cells.items():
+            if key not in shown:
+                cell.frame.grid_remove()
+        for i, key in enumerate(visible):
             cell = self.cells[key]
             cell.frame.grid(row=i // cols, column=i % cols, padx=3, pady=3, sticky="n")
-            cell.number.configure(text=f"{i + 1:0{digits}d}")
+            cell.number.configure(text=f"{position[key] + 1:0{digits}d}")
             cell.frame.configure(highlightbackground=SELECTED if key in self.selected else IDLE)
 
     # ------------------------------------------------------- select and drag
@@ -362,7 +514,7 @@ class App:
         self._paint_selection()
 
     def _motion(self, event) -> None:
-        if not self.drag or not self.selected:
+        if not self.drag or not self.selected or self.view.get() != "order":
             return
         if not self.drag["moving"]:
             if abs(event.x_root - self.drag["x"]) + abs(event.y_root - self.drag["y"]) < 8:
@@ -504,6 +656,8 @@ class App:
             self.lib.undo()
             self._regroup(refresh_status=False)
             self.status_var.set("Última mudança de ordem desfeita.")
+            return
+        if not messagebox.askyesno("Desfazer", "Desfazer a última renomeação dos arquivos?", parent=self.root):
             return
         self._run_rename(self.lib.undo)
 

@@ -40,10 +40,18 @@ def fake_detect(img: Image.Image) -> list[Face]:
     return faces
 
 
+def skin(pid: int) -> tuple[int, int, int]:
+    return ((pid * 97) % 200 + 40, (pid * 53) % 200 + 40, (pid * 31) % 200 + 40)
+
+
 def make_photo(
-    folder: Path, name: str, faces: list[FaceSpec], salt: int, bg=(200, 120, 60), taken: str = ""
+    folder: Path, name: str, faces: list[FaceSpec], salt: int, bg=(200, 120, 60), taken: str = "", hidden=()
 ) -> Path:
+    """Fake photo: faces are painted where they are (so the picture changes with the pose)
+    and encoded in the first rows for fake_detect. ``hidden`` faces are painted but not found."""
     img = Image.new("RGB", (SIDE, SIDE), bg)
+    for pid, size, x, y in [*faces, *hidden]:
+        img.paste(skin(pid), (x, max(y, 3), min(x + size, SIDE - 2), min(y + size, SIDE - 2)))
     for i, (pid, size, x, y) in enumerate(faces):
         img.putpixel((i, 0), (pid, size, x))
         img.putpixel((i, 1), (y, salt % 250, 0))
@@ -300,3 +308,18 @@ def test_undo_apply_forgets_its_order(party: Path):
     assert lib.order == proposal.keys
     lib.undo()
     assert lib.order is None
+
+
+def test_face_turned_away_joins_its_look_alike(party: Path):
+    # Same green room as Ana's photos, but her face was not found.
+    make_photo(party, "a2.png", [], 30, GREEN, hidden=[(1, 51, 41, 30)])
+    seq = order(open_lib(party))
+    assert seq.index("a2.png") - 1 in (seq.index("a1.png"), seq.index("g1.png"))
+    assert seq[-2:] == ["h1.png", "cake.png"]
+
+
+def test_take_with_a_missed_face_stays_in_its_burst(party: Path):
+    # Same burst picture, but Bia's face was not found in this take.
+    make_photo(party, "b2.png", [(1, 30, LEFT + 1, 40)], 31, BLUE, hidden=[(2, 30, RIGHT, 40)])
+    seq = order(open_lib(party))
+    assert contiguous(seq, {"b1.png", "d1.png", "f1.png", "b2.png"})

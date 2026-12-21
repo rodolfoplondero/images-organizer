@@ -53,6 +53,10 @@ DEFAULT_THRESHOLD = 0.55
 BACKGROUND_RATIO = 1 / 3  # a face smaller than this fraction of the largest face is background
 LOOK_SIDE = 16  # image descriptor = LOOK_SIDE x LOOK_SIDE colour thumbnail
 W_PEOPLE, W_POSE, W_IMAGE = 12.0, 1.0, 1.0  # people dominate: other people = far away
+# A photo with no recognized person (face turned away, looking down) joins the
+# recognized photo it looks almost the same as; above this it goes to the end.
+ATTACH_IMAGE = 0.12
+SAME_PICTURE = 0.05  # image distance below which two photos are takes of one picture
 
 ProgressFn = Callable[[int, int, str], None]
 
@@ -107,6 +111,14 @@ class Proposal:
 
     def people(self, key: str) -> list[int]:
         return sorted({n for _, n in self.marks.get(key, [])})
+
+    def by_person(self) -> dict[int, list[str]]:
+        """Person number -> photos with that person, in the order of the list."""
+        out: dict[int, list[str]] = {}
+        for k in self.keys:
+            for n in self.people(k):
+                out.setdefault(n, []).append(k)
+        return dict(sorted(out.items()))
 
 
 @dataclass
@@ -424,10 +436,25 @@ class Library:
             return Proposal(keys, marks, manual=True)
 
         with_people = [i for i, p in enumerate(photos) if marks[p.key]]
-        unknown = [i for i, p in enumerate(photos) if p.faces and not marks[p.key]]
-        no_face = [i for i, p in enumerate(photos) if not p.faces]
-        keys = []
-        for part in (with_people, unknown, no_face):
+        image = _image_distance(photos)
+        attached: dict[int, list[int]] = {}  # recognized photo -> look-alikes without people
+        rest = []
+        for i, p in enumerate(photos):
+            if marks[p.key]:
+                continue
+            near = min(with_people, key=lambda j: image[i, j], default=None)
+            if near is not None and image[i, near] < ATTACH_IMAGE:
+                attached.setdefault(near, []).append(i)
+            else:
+                rest.append(i)
+        chain = []
+        for j in _chain(with_people, dist):
+            chain.append(j)
+            chain += sorted(attached.get(j, []), key=lambda i: image[i, j])
+        unknown = [i for i in rest if photos[i].faces]
+        no_face = [i for i in rest if not photos[i].faces]
+        keys = [photos[i].key for i in chain]
+        for part in (unknown, no_face):
             keys += [photos[i].key for i in _chain(part, dist)]
         return Proposal(keys, marks)
 
@@ -466,8 +493,7 @@ class Library:
         has_face = np.array([bool(p.faces) for p in photos])
         people[has_face[:, None] != has_face[None, :]] = 1.0  # face vs no face
 
-        looks = np.stack([p.look if p.look is not None else np.zeros(LOOK_SIDE**2 * 3, np.float32) for p in photos])
-        image = np.clip((1.0 - looks @ looks.T) / 2.0, 0.0, 1.0)
+        image = _image_distance(photos)
 
         # Pose: for people in both photos, how far their faces moved and resized.
         spot = np.zeros((n, people_n + 1, 3), dtype=np.float32)  # x, y (0..1) and size per person
@@ -494,7 +520,12 @@ class Library:
         pose = np.where(count > 0, (total + unmatched) / np.maximum(count, 1), 0.0)
         pose[(inter == 0) & ((sizes[:, None] + sizes[None, :]) > 0)] = 1.0  # no one in common
         np.fill_diagonal(pose, 0.0)
-        return W_PEOPLE * people + W_POSE * pose + W_IMAGE * image
+        dist = W_PEOPLE * people + W_POSE * pose + W_IMAGE * image
+        # Near-copies of one picture (a face found in one take, missed in the next)
+        # stay together whatever the face detector said.
+        same = image < SAME_PICTURE
+        dist[same] = np.minimum(dist[same], W_IMAGE * image[same])
+        return dist
 
     # ------------------------------------------------------------ manual order
 
@@ -617,6 +648,22 @@ class Library:
 
     # ----------------------------------------------------------------- thumbs
 
+    def face_thumbnail(self, key: str, face: int, size: int = 72) -> Image.Image:
+        """Square crop around one face, for the list of people."""
+        photo = self.photos[key]
+        cache = self.thumbs_dir / f"{key}_face{face}_{size}.jpg"
+        if cache.exists():
+            with Image.open(cache) as img:
+                return img.copy()
+        img = load_image(self.folder / photo.current)
+        x1, y1, x2, y2 = photo.faces[face].bbox
+        pad = 0.35 * max(x2 - x1, y2 - y1)
+        box = (max(0, x1 - pad), max(0, y1 - pad), min(img.width, x2 + pad), min(img.height, y2 + pad))
+        img = ImageOps.fit(img.crop(tuple(int(v) for v in box)), (size, size))
+        self.thumbs_dir.mkdir(parents=True, exist_ok=True)
+        img.save(cache, "JPEG", quality=85)
+        return img
+
     def photo_thumbnail(self, key: str, marks: list[tuple[int, int]], size: int = 180) -> Image.Image:
         """Whole photo shrunk to fit ``size``, with a labeled box on each recognized person."""
         photo = self.photos[key]
@@ -643,6 +690,12 @@ class Library:
         self.thumbs_dir.mkdir(parents=True, exist_ok=True)
         img.save(cache, "JPEG", quality=85)
         return img
+
+
+def _image_distance(photos: list[Photo]) -> np.ndarray:
+    """0 (same picture) .. 1 between the tiny look descriptors of the photos."""
+    looks = np.stack([p.look if p.look is not None else np.zeros(LOOK_SIDE**2 * 3, np.float32) for p in photos])
+    return np.clip((1.0 - looks @ looks.T) / 2.0, 0.0, 1.0)
 
 
 def _chain(items: list[int], dist: np.ndarray) -> list[int]:
