@@ -6,6 +6,7 @@ import os
 import queue
 import threading
 import tkinter as tk
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
@@ -34,6 +35,80 @@ def rigor_to_threshold(rigor: float) -> float:
 
 def threshold_to_rigor(threshold: float) -> float:
     return (T_MAX - threshold) * 100.0 / (T_MAX - T_MIN)
+
+
+def parse_user_date(text: str) -> datetime | None:
+    """Date typed as dd/mm/aaaa hh:mm (seconds and time optional)."""
+    for fmt in ("%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(text.strip(), fmt)
+        except ValueError:
+            continue
+    return None
+
+
+class ApplyDialog(tk.Toplevel):
+    """Confirms Aplicar and asks the date of the first photo for Google Fotos."""
+
+    def __init__(self, parent: tk.Misc, message: str, default: datetime | None):
+        super().__init__(parent)
+        self.title("Aplicar")
+        self.transient(parent)
+        self.resizable(False, False)
+        self.ok = False
+        self.start: datetime | None = None
+        frame = ttk.Frame(self, padding=14)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text=message, justify="left", wraplength=460).pack(anchor="w")
+        self.use = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            frame,
+            text="Gravar datas em sequência, para o Google Fotos mostrar esta ordem",
+            variable=self.use,
+            command=self._toggle,
+        ).pack(anchor="w", pady=(12, 4))
+        row = ttk.Frame(frame)
+        row.pack(anchor="w", padx=(22, 0))
+        ttk.Label(row, text="Data e hora da 1ª foto:").pack(side="left")
+        start = default or datetime.now().replace(second=0, microsecond=0)
+        self.date_var = tk.StringVar(value=start.strftime("%d/%m/%Y %H:%M"))
+        self.entry = ttk.Entry(row, textvariable=self.date_var, width=18)
+        self.entry.pack(side="left", padx=6)
+        ttk.Label(
+            frame,
+            text=(
+                "Formato dd/mm/aaaa hh:mm. Cada foto seguinte fica 1 segundo depois. "
+                "Fotos JPEG recebem a data dentro do arquivo (EXIF, sem mexer na imagem); "
+                "as outras, só a data do arquivo. Desfazer volta as datas antigas."
+            ),
+            foreground="#666",
+            justify="left",
+            wraplength=460,
+        ).pack(anchor="w", padx=(22, 0), pady=(4, 0))
+        self.error = ttk.Label(frame, text="", foreground="#c5221f")
+        self.error.pack(anchor="w", padx=(22, 0))
+        buttons = ttk.Frame(frame)
+        buttons.pack(anchor="e", pady=(10, 0))
+        ttk.Button(buttons, text="Aplicar", command=self._confirm).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Cancelar", command=self.destroy).pack(side="left")
+        self.bind("<Return>", lambda e: self._confirm())
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.grab_set()
+        self.entry.focus_set()
+        self.wait_window()
+
+    def _toggle(self) -> None:
+        self.entry.state(["!disabled"] if self.use.get() else ["disabled"])
+        self.error.configure(text="")
+
+    def _confirm(self) -> None:
+        if self.use.get():
+            self.start = parse_user_date(self.date_var.get())
+            if self.start is None:
+                self.error.configure(text="Data inválida. Use dd/mm/aaaa hh:mm, por exemplo 26/07/2026 15:00.")
+                return
+        self.ok = True
+        self.destroy()
 
 
 class ThumbLoader:
@@ -158,6 +233,7 @@ class App:
         self.people_images: list[ImageTk.PhotoImage] = []
         self._load_job = None
         self.worker: threading.Thread | None = None
+        self._renaming = False
         self.stop_flag = threading.Event()
         self.events: queue.Queue = queue.Queue()
         self.thumbs = ThumbLoader(root)
@@ -273,7 +349,8 @@ class App:
         self.root.bind_all("<Control-Key-2>", lambda e: self._set_view("person"))
 
     def _busy(self) -> bool:
-        return bool(self.worker and self.worker.is_alive())
+        # A rename stays busy until its result is shown, not only while its thread runs.
+        return self._renaming or bool(self.worker and self.worker.is_alive())
 
     def _idle(self, action, need_keys: bool = False):
         """Menu command that does nothing while an analysis or rename is running."""
@@ -454,6 +531,10 @@ class App:
                     self.status_var.set(event[1])
                 elif kind == "analysis_done":
                     self._after_analysis()
+                elif kind == "rename_done":
+                    self._after_rename(event[1], event[2])
+                elif kind == "rename_failed":
+                    self._after_rename(None, error=event[1])
                 elif kind == "error":
                     self._set_busy(False)
                     messagebox.showerror("Erro na análise", event[1])
@@ -628,7 +709,7 @@ class App:
         self._paint_selection()
 
     def _motion(self, event) -> None:
-        if not self.drag or not self.selected or self.view.get() != "order":
+        if not self.drag or not self.selected or self.view.get() != "order" or self._busy():
             return
         if not self.drag["moving"]:
             if abs(event.x_root - self.drag["x"]) + abs(event.y_root - self.drag["y"]) < 8:
@@ -828,16 +909,30 @@ class App:
 
     def _apply(self) -> None:
         plan = self._make_plan()
-        if not plan.items:
-            messagebox.showinfo("Aplicar", "Nada para renomear: os nomes já estão nessa ordem.")
-            return
-        msg = f"Renomear {len(plan.items)} arquivos na pasta?\nVocê pode desfazer depois."
+        if plan.items:
+            msg = f"Renomear {len(plan.items)} arquivos na pasta, na ordem da grade."
+        else:
+            msg = "Os nomes já estão nessa ordem."
         if plan.conflicts:
-            msg += f"\n{len(plan.conflicts)} arquivos ficam como estão por conflito de nome."
-        if not messagebox.askyesno("Aplicar", msg):
+            msg += f"\n{len(plan.conflicts)} arquivos ficam com o nome atual por conflito de nome."
+        msg += "\nVocê pode desfazer depois."
+        dialog = ApplyDialog(self.root, msg, self.lib.first_date())
+        if not dialog.ok:
+            return
+        start = dialog.start
+        if not plan.items and start is None:
             return
         keys = list(self.keys)
-        self._run_rename(lambda: self.lib.apply(plan, order=keys))
+
+        def done(count: int) -> str:
+            text = f"{count} arquivos renomeados."
+            if start is not None:
+                exif, file_only = self.lib.dates_written
+                text += f" Datas gravadas a partir de {start:%d/%m/%Y %H:%M} em {exif + file_only} fotos"
+                text += f" ({file_only} só na data do arquivo)." if file_only else "."
+            return text
+
+        self._run_rename(lambda progress: self.lib.apply(plan, order=keys, start=start, progress=progress), done)
 
     def _undo(self) -> None:
         if self.lib.last_step_is_order():
@@ -854,9 +949,16 @@ class App:
                 self._regroup(refresh_status=False)
             self.status_var.set("Última mudança de ordem desfeita.")
             return
-        if not messagebox.askyesno("Desfazer", "Desfazer a última renomeação dos arquivos?", parent=self.root):
+        dates = self.lib.last_step_has_dates()
+        question = (
+            "Desfazer a última aplicação (nomes e datas)?" if dates else "Desfazer a última renomeação dos arquivos?"
+        )
+        if not messagebox.askyesno("Desfazer", question, parent=self.root):
             return
-        self._run_rename(self.lib.undo)
+        self._run_rename(
+            lambda progress: self.lib.undo(progress),
+            (lambda n: "Nomes e datas da última aplicação desfeitos.") if dates else None,
+        )
 
     def _restore(self) -> None:
         plan = self.lib.restore_plan()
@@ -865,27 +967,44 @@ class App:
         msg = f"Voltar {len(plan.items)} arquivos ao nome original?\nVocê pode desfazer depois."
         if not messagebox.askyesno("Restaurar nomes originais", msg):
             return
-        self._run_rename(lambda: self.lib.apply(plan))
+        self._run_rename(lambda progress: self.lib.apply(plan, progress=progress))
 
-    def _run_rename(self, action) -> None:
+    def _run_rename(self, action, done=None) -> None:
+        """Run a rename (or undo) in the worker thread; the window stays responsive."""
         self.thumbs.cancel_all()
         self.root.configure(cursor="watch")
-        self.root.update_idletasks()
-        try:
-            count = action()
-        except OSError as exc:
+        self._renaming = True
+        self._set_busy(True)
+        self.btn_analyze.state(["disabled"])  # "Parar" does not stop a rename
+        self.status_var.set("Gravando nas fotos… não feche a janela.")
+
+        def progress(n, total, text):
+            self.events.put(("progress", n, total, text))
+
+        def job() -> None:
+            try:
+                self.events.put(("rename_done", action(progress), done))
+            except OSError as exc:
+                self.events.put(("rename_failed", str(exc)))
+
+        self.worker = threading.Thread(target=job, daemon=True)
+        self.worker.start()
+
+    def _after_rename(self, count: int | None, done=None, error: str | None = None) -> None:
+        self._renaming = False
+        self.root.configure(cursor="")
+        self.progress.configure(value=0)
+        if error is not None:
             messagebox.showerror(
-                "Erro ao renomear",
-                f"{exc}\nFeche programas que estejam com as fotos abertas e tente de novo.",
+                "Erro ao gravar",
+                f"{error}\nFeche programas que estejam com as fotos abertas e tente de novo.",
             )
             self.lib.recover()
             self.lib.scan()
-            count = None
-        finally:
-            self.root.configure(cursor="")
         self._regroup(refresh_status=False)
         if count is not None:
-            self.status_var.set(f"{count} arquivos renomeados.")
+            self.status_var.set(done(count) if done else f"{count} arquivos renomeados.")
+        self._set_busy(False)
 
 
 def main(folder: str | None = None) -> None:

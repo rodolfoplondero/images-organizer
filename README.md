@@ -31,10 +31,16 @@ Requer Windows e [Python 3.12](https://www.python.org/downloads/) (o InsightFace
 4. Ajuste o que quiser: clique para marcar (Ctrl ou Shift para várias) e arraste para outra posição. Para mover para longe, clique com o botão direito (ou Ctrl+M) e escolha **Mover para posição…** com o número desejado; também há **Mover para o início** e **Mover para o fim**. As fotos marcadas vão juntas, na ordem em que estavam. A ordem ajustada fica salva; **Refazer sugestão** descarta os ajustes.
 5. O **Rigor** muda quando duas fotos contam como a mesma pessoa: diminua se a mesma pessoa for vista como duas, aumente se pessoas diferentes forem vistas como uma. Ele não mexe numa ordem que você ajustou nem numa ordem já aplicada; para recalcular, use **Refazer sugestão** (isso descarta as fotos que você arrastou).
 6. No menu **Exibir > Por rosto**, a lista de pessoas aparece à esquerda; clique numa para ver só as fotos dela (o número continua sendo a posição na ordem). Ali também dá para usar o botão direito para mover uma foto para a posição N. **Exibir > Ordem sugerida** volta à lista completa, onde dá para arrastar. Atalhos: Ctrl+1 e Ctrl+2.
-7. **Simular** mostra a lista de renomeações sem mexer em nada. **Aplicar** renomeia na ordem da tela.
-8. **Desfazer última ação** volta um passo (renomeação ou mudança de ordem). **Restaurar nomes originais** volta tudo ao nome de origem (e também pode ser desfeito).
+7. **Simular** mostra a lista de renomeações sem mexer em nada. **Aplicar** renomeia na ordem da tela e, com a opção **Gravar datas em sequência** marcada, dá a cada foto uma data 1 segundo depois da anterior, a partir da data e hora que você escolher (vem preenchida com a data mais antiga das fotos). Isso faz o Google Fotos, que ordena pela data e não pelo nome, mostrar a mesma ordem. Nas fotos JPEG a data é gravada dentro do arquivo (EXIF), sem mexer na imagem nem nos outros dados; nas outras muda só a data do arquivo.
+8. **Desfazer última ação** volta um passo (renomeação ou mudança de ordem); depois de um **Aplicar** com datas, volta também as datas antigas. **Restaurar nomes originais** volta tudo ao nome de origem (e também pode ser desfeito).
 
 Fotos novas adicionadas depois são analisadas no próximo **Analisar** e entram ao lado da foto mais parecida; **Aplicar** de novo renumera a pasta inteira. Pastas organizadas pela versão antiga (`pessoa_01__…`) passam para a sequência no próximo **Aplicar**; as correções antigas (juntar/tirar grupos) não valem mais.
+
+## Google Fotos
+
+O Google Fotos ordena pela data em que a foto foi tirada, não pelo nome. Por isso o **Aplicar** pode gravar datas em sequência (veja o passo 7). Se as fotos já foram enviadas antes, apague essas cópias no Google Fotos e esvazie a lixeira de lá antes de enviar de novo, para não ficar com as datas antigas. Num álbum, use **Ordenar fotos > Mais antigas primeiro**.
+
+**Restaurar nomes originais** volta só os nomes; as datas antigas voltam com **Desfazer última ação**, um passo por vez.
 
 ## Formatos e escopo
 
