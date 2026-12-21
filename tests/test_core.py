@@ -216,6 +216,124 @@ def test_failed_rename_midway_is_recovered(party: Path, monkeypatch):
     assert names_on_disk(party) == {it.src for it in plan.items}
 
 
+def keys_of(lib: Library, *originals: str) -> list[str]:
+    wanted = set(originals)
+    return [k for k, p in lib.photos.items() if p.original in wanted]
+
+
+def group_keys(lib: Library, assignment, label: str) -> list[str]:
+    return [k for k, a in assignment.items() if a.label == label]
+
+
+def test_merge_groups_survives_slider_and_reopen(party: Path):
+    lib = open_lib(party)
+    a = lib.propose()
+    lib.link(group_keys(lib, a, "pessoa_01") + group_keys(lib, a, "pessoa_02"))
+    for threshold in (0.01, 0.55, 0.9):
+        labels = labels_by_original(lib, lib.propose(threshold))
+        assert labels["a1.png"] == labels["b1.png"] == labels["group.png"] == "pessoa_01"
+
+    reopened = open_lib(party)
+    labels = labels_by_original(reopened, reopened.propose(0.01))
+    assert labels["a1.png"] == labels["b1.png"] == "pessoa_01"
+
+
+def test_merge_with_named_group_takes_the_name(party: Path):
+    lib = open_lib(party)
+    a = lib.propose()
+    lib.apply(lib.plan(a, {"pessoa_02": "Bia"}), a)
+    a = lib.propose()
+    lib.link(group_keys(lib, a, "pessoa_01") + group_keys(lib, a, "Bia"))
+    labels = labels_by_original(lib, lib.propose())
+    assert labels["a1.png"] == labels["b1.png"] == "Bia"
+
+
+def test_take_photo_out_of_group(party: Path):
+    lib = open_lib(party)
+    a = lib.propose()
+    p1 = group_keys(lib, a, "pessoa_01")
+    p2 = group_keys(lib, a, "pessoa_02")
+    lib.separate(keys_of(lib, "a3.png"), p1)
+    lib.separate(keys_of(lib, "group.png"), p2)
+    for threshold in (0.3, 0.55, 0.9):
+        labels = labels_by_original(lib, lib.propose(threshold))
+        assert labels["a3.png"] == OTHERS  # its only face is the group it left
+        assert labels["group.png"] == "pessoa_01"  # its second face decides now
+        assert labels["a1.png"] == "pessoa_01"
+
+
+def test_move_photo_to_another_group(party: Path):
+    lib = open_lib(party)
+    a = lib.propose()
+    lib.move(keys_of(lib, "a3.png"), group_keys(lib, a, "pessoa_01"), group_keys(lib, a, "pessoa_02"))
+    labels = labels_by_original(lib, lib.propose(0.01))
+    assert labels["a3.png"] == "pessoa_02"
+    assert labels["a1.png"] == "pessoa_01"
+
+
+def test_move_photo_out_of_named_group(party: Path):
+    lib = open_lib(party)
+    a = lib.propose()
+    lib.apply(lib.plan(a), a)
+    a = lib.propose()
+    lib.apply(lib.plan(a, {"pessoa_01": "Ana"}), a)
+
+    a = lib.propose()
+    lib.move(keys_of(lib, "a3.png"), group_keys(lib, a, "Ana"), group_keys(lib, a, "pessoa_02"))
+    a = lib.propose()
+    labels = labels_by_original(lib, a)
+    assert labels["a3.png"] == labels["b1.png"] == "pessoa_02"
+    assert labels["a1.png"] == "Ana"
+
+    lib.apply(lib.plan(a), a)
+    reopened = open_lib(party)
+    labels = labels_by_original(reopened, reopened.propose(0.01))
+    assert labels["a3.png"] == labels["b1.png"] == "pessoa_02"
+    assert labels["a1.png"] == "Ana"
+
+
+def test_move_from_named_group_into_small_named_group(party: Path):
+    lib = open_lib(party)
+    a = lib.propose()
+    lib.apply(lib.plan(a), a)
+    a = lib.propose()
+    lib.apply(lib.plan(a, {"pessoa_01": "Ana", "pessoa_02": "Zeca"}), a)
+    a = lib.propose()
+    lib.separate(keys_of(lib, "b1.png", "b2.png"), group_keys(lib, a, "Zeca"))  # Zeca keeps 1 photo
+    a = lib.propose()
+    lib.apply(lib.plan(a), a)
+
+    a = lib.propose()
+    zeca = group_keys(lib, a, "Zeca")
+    assert len(zeca) == 1
+    lib.move(keys_of(lib, "a3.png"), group_keys(lib, a, "Ana"), zeca)
+    labels = labels_by_original(lib, lib.propose())
+    assert labels["a3.png"] == "Zeca"  # "Ana" would win the alphabetical tie without the fix
+    assert labels["a1.png"] == "Ana"
+
+
+def test_linking_one_off_photos_makes_a_new_group(party: Path):
+    make_photo(party, "lonely2.png", [(6, 100)], 50)
+    lib = open_lib(party)
+    lib.link(keys_of(lib, "lonely.png", "lonely2.png"))
+    labels = labels_by_original(lib, lib.propose())
+    assert labels["lonely.png"] == labels["lonely2.png"] == "pessoa_03"
+
+
+def test_undo_manual_correction_and_link_overrides_separate(party: Path):
+    lib = open_lib(party)
+    a = lib.propose()
+    p1 = group_keys(lib, a, "pessoa_01")
+    lib.separate(keys_of(lib, "a3.png"), p1)
+    assert labels_by_original(lib, lib.propose())["a3.png"] == OTHERS
+    assert lib.undo() == 1
+    assert labels_by_original(lib, lib.propose())["a3.png"] == "pessoa_01"
+
+    lib.separate(keys_of(lib, "a3.png"), p1)
+    lib.link(keys_of(lib, "a3.png", "a1.png"))  # user changed their mind
+    assert labels_by_original(lib, lib.propose())["a3.png"] == "pessoa_01"
+
+
 def test_original_names_that_look_prefixed(tmp_path: Path):
     make_photo(tmp_path, "pessoa_09__x.png", [(1, 100)], 1)
     make_photo(tmp_path, "IMG__2.png", [(1, 90)], 2)

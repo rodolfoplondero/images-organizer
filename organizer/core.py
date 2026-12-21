@@ -162,6 +162,11 @@ class Library:
         self.thumbs_dir = self.state_dir / "thumbs"
         self.photos: dict[str, Photo] = {}
         self.history: list[dict] = []
+        # Manual corrections by the user, by photo hash:
+        # links  = sets of photos that are the same person (never split by re-clustering)
+        # cannot = photo -> photos it must never share a group with
+        self.links: list[list[str]] = []
+        self.cannot: dict[str, list[str]] = {}
         self.duplicates: list[str] = []  # file names skipped because their content repeats
         self._known: dict[str, Photo] = {}
         self._load()
@@ -197,6 +202,8 @@ class Library:
                 face=p.get("face"),
             )
         self.history = data.get("history", [])
+        self.links = data.get("links", [])
+        self.cannot = data.get("cannot", {})
 
     def save(self) -> None:
         self.state_dir.mkdir(exist_ok=True)
@@ -217,7 +224,13 @@ class Library:
             }
             if p.faces:
                 embeddings[key] = np.stack([f.embedding for f in p.faces]).astype(np.float32)
-        data = {"version": 1, "photos": photos_json, "history": self.history}
+        data = {
+            "version": 1,
+            "photos": photos_json,
+            "history": self.history,
+            "links": self.links,
+            "cannot": self.cannot,
+        }
         tmp = self.state_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
         os.replace(tmp, self.state_path)
@@ -427,7 +440,143 @@ class Library:
                 next_no += 1
         for k, (c, i) in chosen_cluster.items():
             result[k] = Assignment(cluster_label[c], i)
+        return self._apply_constraints(result, threshold, next_no)
+
+    # ------------------------------------------------------- manual corrections
+
+    def _apply_constraints(
+        self, result: dict[str, Assignment], threshold: float, next_no: int
+    ) -> dict[str, Assignment]:
+        """Apply the user's corrections on top of the automatic proposal."""
+        # Same person: every linked photo gets one label. Names win over numbers.
+        for comp in self.links:
+            members = [k for k in comp if k in result]
+            if len(members) < 2:
+                continue
+            votes: dict[str, int] = {}
+            for k in members:
+                # A photo taken out of a group does not vote for that group's label.
+                forbidden = {result[o].label for o in self.cannot.get(k, []) if o in result}
+                if result[k].label in forbidden:
+                    continue
+                votes[result[k].label] = votes.get(result[k].label, 0) + 1
+            named = [l for l in votes if is_named(l)]
+            auto = [l for l in votes if is_auto(l)]
+            pool = named or auto
+            if pool:
+                label = sorted(pool, key=lambda l: (-votes[l], l.casefold()))[0]
+            else:  # only sem_rosto / outros photos: a new group
+                label = f"{AUTO_PREFIX}{next_no:02d}"
+                next_no += 1
+            centroid = self._centroid(result, [k for k in members if result[k].label == label])
+            for k in members:
+                result[k] = Assignment(label, self._best_face(k, centroid))
+
+        # Not this person: move the photo out of a group it was taken out of.
+        # A link is newer than any separation of the same photo (separating drops
+        # its links), so linked photos skip this step.
+        linked = {k for comp in self.links for k in comp}
+        for key, others in self.cannot.items():
+            if key not in result or key in linked:
+                continue
+            bad = {result[o].label for o in others if o in result} - {NO_FACE, OTHERS}
+            if result[key].label not in bad:
+                continue
+            photo = self.photos[key]
+            if not photo.faces:
+                result[key] = Assignment(NO_FACE, None)
+                continue
+            groups: dict[str, list[str]] = {}
+            for k, a in result.items():
+                if a.label not in bad and a.label not in (NO_FACE, OTHERS) and k != key:
+                    groups.setdefault(a.label, []).append(k)
+            best: tuple[float, str, int] | None = None
+            for label, keys in groups.items():
+                centroid = self._centroid(result, keys)
+                if centroid is None:
+                    continue
+                for i, f in enumerate(photo.faces):
+                    dist = 1.0 - float(centroid @ f.embedding)
+                    if dist < threshold and (best is None or dist < best[0]):
+                        best = (dist, label, i)
+            result[key] = Assignment(best[1], best[2]) if best else Assignment(OTHERS, None)
         return result
+
+    def _centroid(self, result: dict[str, Assignment], keys: list[str]) -> np.ndarray | None:
+        embs = [
+            self.photos[k].faces[result[k].face].embedding
+            for k in keys
+            if result[k].face is not None and self.photos[k].faces
+        ]
+        if not embs:
+            return None
+        return _normalize(np.mean(embs, axis=0, keepdims=True))[0]
+
+    def _best_face(self, key: str, centroid: np.ndarray | None) -> int | None:
+        photo = self.photos[key]
+        if not photo.faces:
+            return None
+        if centroid is None:
+            return max(range(len(photo.faces)), key=lambda i: photo.faces[i].area)
+        return max(range(len(photo.faces)), key=lambda i: float(centroid @ photo.faces[i].embedding))
+
+    def _snapshot_constraints(self) -> None:
+        self.history.append(
+            {
+                "type": "constraints",
+                "status": "done",
+                "links": [list(c) for c in self.links],
+                "cannot": {k: list(v) for k, v in self.cannot.items()},
+            }
+        )
+
+    def link(self, keys: list[str]) -> None:
+        """Mark photos as the same person (merge groups). One undo step."""
+        if len(set(keys)) < 2:
+            return
+        self._snapshot_constraints()
+        self._link(keys)
+        self.save()
+
+    def separate(self, keys: list[str], group_keys: list[str]) -> None:
+        """Take photos out of a group: they never go back with the rest of it. One undo step."""
+        self._snapshot_constraints()
+        self._separate(keys, group_keys)
+        self.save()
+
+    def move(self, keys: list[str], group_keys: list[str], target_keys: list[str]) -> None:
+        """Move photos from their group to another group. One undo step."""
+        self._snapshot_constraints()
+        self._separate(keys, group_keys)
+        self._link(list(keys) + list(target_keys))
+        self.save()
+
+    def _link(self, keys: list[str]) -> None:
+        merged = set(keys)
+        rest = []
+        for comp in self.links:
+            if merged & set(comp):
+                merged |= set(comp)
+            else:
+                rest.append(comp)
+        self.links = rest + [sorted(merged)]
+        for k in merged:  # a new "same person" overrides an old "not this person"
+            if k in self.cannot:
+                left = [o for o in self.cannot[k] if o not in merged]
+                if left:
+                    self.cannot[k] = left
+                else:
+                    del self.cannot[k]
+
+    def _separate(self, keys: list[str], group_keys: list[str]) -> None:
+        moving = set(keys)
+        rest = set(group_keys) - moving
+        self.links = [
+            [k for k in comp if k not in moving] for comp in self.links
+        ]
+        self.links = [c for c in self.links if len(c) >= 2]
+        for k in moving:
+            self.cannot[k] = sorted(set(self.cannot.get(k, [])) | rest)
 
     def _decisive_face(self, photo: Photo) -> int | None:
         if not photo.faces:
@@ -548,6 +697,12 @@ class Library:
         if not self.history:
             return 0
         batch = self.history[-1]
+        if batch.get("type") == "constraints":
+            self.links = batch["links"]
+            self.cannot = batch["cannot"]
+            self.history.pop()
+            self.save()
+            return 1
         by_name = {p.current: p for p in self.photos.values()}
         pairs = [(dst, src) for src, dst in batch["renames"] if dst in by_name]
         if batch["renames"] and not pairs:

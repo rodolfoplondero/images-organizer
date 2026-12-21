@@ -116,6 +116,8 @@ class App:
         self.events: queue.Queue = queue.Queue()
         self.thumbs = ThumbLoader(root)
         self.blanks: dict[int, tk.PhotoImage] = {}
+        self.selected: dict[str, tk.BooleanVar] = {}  # group label -> checked
+        self.groups_by_label: dict[str, Group] = {}
 
         root.title("Organizar Fotos por Pessoa")
         self.k = max(1.0, root.winfo_fpixels("1i") / 96.0)  # screen scale factor
@@ -169,11 +171,17 @@ class App:
         self.progress = ttk.Progressbar(status, length=220, mode="determinate")
         self.progress.pack(side="right")
 
+        sel = ttk.Frame(self.root, padding=(8, 0, 8, 4))
+        sel.pack(fill="x")
+        self.btn_merge = ttk.Button(sel, text="Juntar selecionados", command=self._merge_selected)
+        self.btn_merge.pack(side="left")
         hint = (
-            "Dê um nome ao grupo e clique em Aplicar. Mesmo nome em dois grupos = junta os grupos. "
-            "Grupos com nome ficam travados quando você mexe no rigor."
+            "Marque 2+ grupos da mesma pessoa e clique em Juntar. Em Ver fotos, tire ou mova fotos erradas. "
+            "Dê nomes e clique em Aplicar. Juntar e nomes ficam fixos quando você mexe no rigor."
         )
-        ttk.Label(self.root, text=hint, foreground="#555", padding=(8, 0, 8, 4), wraplength=int(1060 * self.k)).pack(fill="x")
+        ttk.Label(sel, text=hint, foreground="#555", padding=(10, 0, 0, 0), wraplength=int(900 * self.k)).pack(
+            side="left", fill="x", expand=True
+        )
         self.gallery = ScrollFrame(self.root, padding=(8, 0, 8, 8))
         self.gallery.pack(fill="both", expand=True)
 
@@ -190,6 +198,14 @@ class App:
         renamed = has_lib and not busy and any(p.current != p.original for p in self.lib.photos.values())
         self.btn_restore.state(["!disabled"] if renamed else ["disabled"])
         self.scale.state(["disabled"] if busy or not ready else ["!disabled"])
+        self._update_merge_button(ready)
+
+    def _update_merge_button(self, ready: bool | None = None) -> None:
+        if ready is None:
+            ready = self.lib is not None and bool(self.assignment) and not (self.worker and self.worker.is_alive())
+        n = sum(1 for v in self.selected.values() if v.get())
+        self.btn_merge.configure(text=f"Juntar selecionados ({n})" if n else "Juntar selecionados")
+        self.btn_merge.state(["!disabled"] if ready and n >= 2 else ["disabled"])
 
     # ------------------------------------------------------------------ folder
 
@@ -291,15 +307,29 @@ class App:
         self.gallery.clear()
         self.images.clear()
         self.name_vars = {}
+        self.selected = {}
         groups = self.lib.groups(self.assignment)
+        self.groups_by_label = {g.label: g for g in groups}
         for idx, group in enumerate(groups):
             self._group_card(group, idx, typed.get(group.label, ""))
+        self._update_merge_button()
 
     def _group_card(self, group: Group, idx: int, typed: str) -> None:
-        card = ttk.Frame(self.gallery.inner, padding=6, relief="groove")
+        card = tk.Frame(self.gallery.inner, padx=6, pady=6, highlightthickness=2, highlightbackground="#ccc")
         card.grid(row=idx // COLUMNS, column=idx % COLUMNS, padx=4, pady=4, sticky="n")
-        pic = tk.Label(card, image=self._blank(self.thumb), bg="#ddd")
+        pic = tk.Label(card, image=self._blank(self.thumb), bg="#ddd", cursor="hand2")
         pic.pack()
+        person = group.label not in (NO_FACE, OTHERS)
+        if person:
+            var = tk.BooleanVar(value=False)
+            self.selected[group.label] = var
+
+            def changed(*_):
+                card.configure(highlightbackground="#1a73e8" if var.get() else "#ccc")
+                self._update_merge_button()
+
+            var.trace_add("write", changed)
+            pic.bind("<Button-1>", lambda e: var.set(not var.get()))
         if group.rep:
             key, face = group.rep
         else:
@@ -313,12 +343,21 @@ class App:
         title = {NO_FACE: "Sem rosto", OTHERS: "Outros (rostos únicos)"}.get(group.label, group.label)
         ttk.Label(card, text=title, font=("Segoe UI", 9, "bold"), wraplength=self.thumb + 20).pack(pady=(4, 0))
         ttk.Label(card, text=f"{group.count} foto{'s' if group.count != 1 else ''}").pack()
-        if group.label not in (NO_FACE, OTHERS):
-            var = tk.StringVar(value=typed)
-            self.name_vars[group.label] = var
-            entry = ttk.Entry(card, textvariable=var, width=16)
-            entry.pack(pady=2)
+        if person:
+            name = tk.StringVar(value=typed)
+            self.name_vars[group.label] = name
+            ttk.Entry(card, textvariable=name, width=16).pack(pady=2)
+            ttk.Checkbutton(card, text="Selecionar", variable=self.selected[group.label]).pack()
         ttk.Button(card, text="Ver fotos", command=lambda g=group: self._show_photos(g)).pack(pady=(2, 0))
+
+    def _merge_selected(self) -> None:
+        labels = [l for l, v in self.selected.items() if v.get()]
+        if len(labels) < 2:
+            return
+        keys = [k for l in labels for k in self.groups_by_label[l].keys]
+        self.lib.link(keys)
+        self._regroup(refresh_status=False)
+        self.status_var.set(f"{len(labels)} grupos juntados. Clique em Aplicar para renomear os arquivos.")
 
     def _blank(self, size: int) -> tk.PhotoImage:
         if size not in self.blanks:
@@ -326,26 +365,92 @@ class App:
         return self.blanks[size]
 
     def _show_photos(self, group: Group) -> None:
+        """Faces of a group, to take wrong photos out or move them to another group."""
         win = tk.Toplevel(self.root)
-        win.title(f"{group.label} · {group.count} fotos")
-        win.geometry("860x600")
+        title = {NO_FACE: "Sem rosto", OTHERS: "Outros"}.get(group.label, group.label)
+        win.title(f"{title} · {group.count} fotos")
+        win.geometry(f"{int(900 * self.k)}x{int(640 * self.k)}")
+        person = group.label not in (NO_FACE, OTHERS)
+
+        bar = ttk.Frame(win, padding=6)
+        bar.pack(side="bottom", fill="x")
+        checks: dict[str, tk.BooleanVar] = {}
+        count_var = tk.StringVar(value="Nenhuma foto marcada. Clique no rosto para marcar; duplo clique abre a foto.")
+        ttk.Label(bar, textvariable=count_var).pack(side="left")
+        targets = [g.label for g in self.groups_by_label.values() if g.label not in (NO_FACE, OTHERS, group.label)]
+        target_var = tk.StringVar(value=targets[0] if targets else "")
+        btn_move = ttk.Button(bar, text="Mover", command=lambda: do_move())
+        btn_move.pack(side="right", padx=2)
+        combo = ttk.Combobox(bar, textvariable=target_var, values=targets, state="readonly", width=18)
+        combo.pack(side="right", padx=2)
+        ttk.Label(bar, text="Mover para:").pack(side="right", padx=(12, 2))
+        btn_out = ttk.Button(bar, text="Tirar do grupo", command=lambda: do_separate())
+        btn_out.pack(side="right", padx=2)
+
+        def marked() -> list[str]:
+            return [k for k, v in checks.items() if v.get()]
+
+        def refresh(*_):
+            n = len(marked())
+            count_var.set(f"{n} foto{'s' if n != 1 else ''} marcada{'s' if n != 1 else ''}." if n else
+                          "Nenhuma foto marcada. Clique no rosto para marcar; duplo clique abre a foto.")
+            btn_out.state(["!disabled"] if n and person else ["disabled"])
+            btn_move.state(["!disabled"] if n and targets else ["disabled"])
+
+        def done(message: str) -> None:
+            win.destroy()
+            self._regroup(refresh_status=False)
+            self.status_var.set(message + " Clique em Aplicar para renomear os arquivos.")
+
+        def do_separate():
+            keys = marked()
+            self.lib.separate(keys, group.keys)
+            done(f"{len(keys)} foto(s) tiradas de {group.label}.")
+
+        def do_move():
+            keys = marked()
+            target = self.groups_by_label.get(target_var.get())
+            if not keys or target is None:
+                return
+            self.lib.move(keys, group.keys if person else keys, target.keys)
+            done(f"{len(keys)} foto(s) movidas para {target.label}.")
+
         frame = ScrollFrame(win, padding=6)
         frame.pack(fill="both", expand=True)
         refs: list[ImageTk.PhotoImage] = []
         win.refs = refs  # keep images alive with the window
         cols = 5
         for i, key in enumerate(group.keys):
-            cell = ttk.Frame(frame.inner, padding=4)
-            cell.grid(row=i // cols, column=i % cols, sticky="n")
-            pic = tk.Label(cell, image=self._blank(self.photo_thumb), bg="#eee")
+            var = tk.BooleanVar(value=False)
+            checks[key] = var
+            cell = tk.Frame(frame.inner, padx=4, pady=4, highlightthickness=2, highlightbackground="#eee")
+            cell.grid(row=i // cols, column=i % cols, sticky="n", padx=2, pady=2)
+            pic = tk.Label(cell, image=self._blank(self.photo_thumb), bg="#eee", cursor="hand2")
             pic.pack()
-            ttk.Label(cell, text=self.lib.photos[key].original, wraplength=self.photo_thumb).pack()
+            photo = self.lib.photos[key]
+            ttk.Checkbutton(cell, text=photo.original, variable=var).pack()
 
-            def show(photo, label=pic):
-                refs.append(photo)
-                label.configure(image=photo)
+            def changed(*_, c=cell, v=var):
+                c.configure(highlightbackground="#1a73e8" if v.get() else "#eee")
+                refresh()
 
-            self.thumbs.request(self.lib, key, None, self.photo_thumb, show)
+            var.trace_add("write", changed)
+            pic.bind("<Button-1>", lambda e, v=var: v.set(not v.get()))
+            pic.bind("<Double-Button-1>", lambda e, p=photo: self._open_photo(p.current))
+
+            def show(img, label=pic):
+                refs.append(img)
+                label.configure(image=img)
+
+            face = self.assignment[key].face if key in self.assignment else None
+            self.thumbs.request(self.lib, key, face, self.photo_thumb, show)
+        refresh()
+
+    def _open_photo(self, name: str) -> None:
+        try:
+            os.startfile(self.lib.folder / name)  # type: ignore[attr-defined]
+        except (OSError, AttributeError):
+            pass
 
     # ----------------------------------------------------------------- rename
 
@@ -402,6 +507,12 @@ class App:
         self._run_rename(lambda: self.lib.apply(plan, self.assignment), clear_names=True)
 
     def _undo(self) -> None:
+        last = next((b for b in reversed(self.lib.history) if b.get("status") == "done"), None)
+        if last and last.get("type") == "constraints":
+            self.lib.undo()
+            self._regroup(refresh_status=False)
+            self.status_var.set("Última correção (juntar/tirar/mover) desfeita.")
+            return
         self._run_rename(self.lib.undo, clear_names=True)
 
     def _restore(self) -> None:
