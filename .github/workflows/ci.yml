@@ -44,8 +44,11 @@ jobs:
       - run: pip install bandit pip-audit
       - name: Bandit (code, medium severity and up)
         run: bandit -c pyproject.toml -r organizer organize.py -ll
+      # CVE-2026-137940: a crafted TIFF can crash Pillow's ImageMath (integer divide or modulo by -1).
+      # The app and its dependencies do not use ImageMath, and no fixed Pillow is released yet (<= 13.0.0).
+      # Remove the exception once a fixed version is out, or before using ImageMath.
       - name: pip-audit (known vulnerabilities in dependencies)
-        run: pip-audit -r requirements.txt --progress-spinner off
+        run: pip-audit -r requirements.txt --progress-spinner off --ignore-vuln CVE-2026-137940
 
   tests:
     name: Tests (${{ matrix.os }})
