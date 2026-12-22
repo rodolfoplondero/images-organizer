@@ -28,15 +28,18 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import io
 import json
 import os
+import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Callable
 
 import numpy as np
+import piexif
 from PIL import Image, ImageDraw, ImageOps
 
 try:
@@ -58,6 +61,14 @@ W_PEOPLE, W_POSE, W_IMAGE = 12.0, 1.0, 1.0  # people dominate: other people = fa
 # recognized photo it looks almost the same as; above this it goes to the end.
 ATTACH_IMAGE = 0.12
 SAME_PICTURE = 0.05  # image distance below which two photos are takes of one picture
+# Date tags written so photo services (Google Fotos) show the chosen order.
+DATE_TAGS = (
+    ("0th", piexif.ImageIFD.DateTime),
+    ("Exif", piexif.ExifIFD.DateTimeOriginal),
+    ("Exif", piexif.ExifIFD.DateTimeDigitized),
+)
+DATE_STEP = timedelta(seconds=1)
+NAME_DATE = re.compile(r"(?:IMG|VID|PXL|IMG_)[-_]?(\d{8})[-_]")  # e.g. IMG-20260726-WA0001.jpg
 
 ProgressFn = Callable[[int, int, str], None]
 
@@ -168,6 +179,59 @@ def parse_taken(value: str | None) -> datetime | None:
         return None
 
 
+def name_date(name: str) -> datetime | None:
+    """Day in a name such as ``IMG-20260726-WA0001.jpg`` (WhatsApp, phones)."""
+    m = NAME_DATE.search(name)
+    try:
+        return datetime.strptime(m.group(1), "%Y%m%d") if m else None
+    except ValueError:
+        return None
+
+
+def _is_jpeg(path: Path) -> bool:
+    return path.suffix.lower() in (".jpg", ".jpeg")
+
+
+def read_dates(path: Path) -> dict[str, str | None]:
+    """The date tags of a JPEG as text (None when missing), keyed by tag number."""
+    exif = piexif.load(path.read_bytes())
+    out: dict[str, str | None] = {}
+    for ifd, tag in DATE_TAGS:
+        value = exif[ifd].get(tag)
+        out[str(tag)] = value.decode("ascii", "replace").strip("\x00 ") if value else None
+    return out
+
+
+def write_dates(path: Path, values: dict[str, str | None]) -> str:
+    """Set the date tags of a JPEG without touching the image data or other tags.
+
+    Only the EXIF block is rewritten (lossless); a missing value removes the tag.
+    The new file is written next to the old one and swapped in, so a failure
+    never leaves a broken photo. Returns the content hash of the new file.
+    """
+    raw = path.read_bytes()
+    exif = piexif.load(raw)
+    for ifd, tag in DATE_TAGS:
+        value = values.get(str(tag))
+        if value is None:
+            exif[ifd].pop(tag, None)
+        else:
+            exif[ifd][tag] = value.encode("ascii")
+    out = io.BytesIO()
+    piexif.insert(piexif.dump(exif), raw, out)
+    data = out.getvalue()
+    tmp = path.with_name(f".{path.name}.dates.part")
+    tmp.write_bytes(data)
+    try:
+        with Image.open(tmp) as img:
+            img.verify()
+        _replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return hashlib.sha1(data, usedforsecurity=False).hexdigest()
+
+
 def image_look(img: Image.Image) -> np.ndarray:
     """Tiny colour descriptor of a whole picture: zero mean, unit length."""
     v = np.asarray(img.convert("RGB").resize((LOOK_SIDE, LOOK_SIDE), Image.BILINEAR), dtype=np.float32).ravel()
@@ -177,7 +241,7 @@ def image_look(img: Image.Image) -> np.ndarray:
 
 
 def file_sha1(path: Path) -> str:
-    h = hashlib.sha1()
+    h = hashlib.sha1(usedforsecurity=False)  # file identity, not security
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
@@ -222,6 +286,8 @@ class Library:
         self.history: list[dict] = []
         self.order: list[str] | None = None  # manual order set by dragging, by photo hash
         self.duplicates: list[str] = []  # file names skipped because their content repeats
+        self.aliases: dict[str, str] = {}  # hash after a date write -> the photo's key
+        self.dates_written = (0, 0)  # last apply: (EXIF dates, file dates only)
         self._known: dict[str, Photo] = {}
         self._load()
         self._recover_pending()
@@ -263,6 +329,7 @@ class Library:
             )
         self.history = data.get("history", [])
         self.order = data.get("order")
+        self.aliases = data.get("aliases", {})
         if data.get("version", 1) < 3:
             # Older corrections grouped people or scenes; they mean nothing for a chain.
             self.history = [b for b in self.history if b.get("type") != "constraints"]
@@ -295,6 +362,7 @@ class Library:
             "photos": photos_json,
             "order": self.order,
             "history": self.history,
+            "aliases": self.aliases,
         }
         tmp = self.state_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -315,7 +383,7 @@ class Library:
             for path in self.folder.iterdir():
                 if not path.name.startswith(TMP_MARK):
                     continue
-                final = path.name[len(TMP_MARK):].split("~", 1)[-1]
+                final = path.name[len(TMP_MARK) :].split("~", 1)[-1]
                 target = self.folder / final
                 if final and not target.exists():
                     os.rename(path, target)
@@ -357,6 +425,7 @@ class Library:
                 key = cached.key
             else:
                 key = file_sha1(path)
+                key = self.aliases.get(key, key)  # same photo, dates written by us
             if key in found:
                 self.duplicates.append(path.name)
                 continue
@@ -480,7 +549,7 @@ class Library:
             if getattr(self, "_tree_for", None) != faces:
                 emb = np.stack([self.photos[k].faces[i].embedding for k, i in faces])
                 self._tree, self._tree_for = _face_tree(emb), list(faces)
-            cluster_of = dict(zip(faces, _cluster(self._tree, len(faces), threshold)))
+            cluster_of = dict(zip(faces, _cluster(self._tree, len(faces), threshold), strict=True))
         photos_of: dict[int, set[str]] = {}
         for (k, _), c in cluster_of.items():
             photos_of.setdefault(c, set()).add(k)
@@ -580,27 +649,96 @@ class Library:
             result.items.append(RenameItem(photo.key, photo.current, dst))
         return result
 
-    def apply(self, plan: PlanResult, order: list[str] | None = None) -> int:
+    def first_date(self) -> datetime | None:
+        """Earliest date among the photos: EXIF date taken, else the day in the name."""
+        found = [parse_taken(p.taken) or name_date(p.original) for p in self.photos.values()]
+        found = [d for d in found if d]
+        return min(found) if found else None
+
+    def apply(
+        self,
+        plan: PlanResult,
+        order: list[str] | None = None,
+        start: datetime | None = None,
+        progress: ProgressFn | None = None,
+    ) -> int:
         """Rename files in two phases, journaled so an interruption can be finished.
 
         ``order`` (the order the names follow) is kept, so later changes such as
         the slider or new photos do not reshuffle what is already on disk.
+        With ``start``, each photo in ``order`` also gets a date taken one second
+        after the previous one, so photo services show the same order. The old
+        dates are kept in the same step, so one undo brings back both.
         """
         items = plan.items
-        if not items:
+        dated = [k for k in (order or []) if k in self.photos] if start else []
+        if not items and not dated:
             return 0
         batch = {"status": "pending", "renames": [[it.src, it.dst] for it in items]}
         if order is not None:
             batch["order"] = self.order
             self.order = list(order)
+        if dated:
+            batch["dates"] = [self._old_dates(k) for k in dated]
         self.history.append(batch)
         self.save()
         self._rename_two_phase([(it.src, it.dst) for it in items])
         for it in items:
             self.photos[it.key].current = it.dst
+        if dated:
+            stamps = [(start + n * DATE_STEP).strftime("%Y:%m:%d %H:%M:%S") for n in range(len(dated))]
+            for entry, stamp in zip(batch["dates"], stamps, strict=True):
+                entry["new"] = stamp
+            self.dates_written = self._set_dates(
+                progress, [(e["key"], {str(t): e["new"] for _, t in DATE_TAGS}, e["new"]) for e in batch["dates"]]
+            )
         batch["status"] = "done"
         self.save()
         return len(items)
+
+    def _old_dates(self, key: str) -> dict:
+        photo = self.photos[key]
+        path = self.folder / photo.current
+        try:
+            tags = read_dates(path) if _is_jpeg(path) else None
+        except Exception:
+            tags = None  # EXIF unreadable: only the file date is changed
+        return {"key": key, "tags": tags, "mtime": path.stat().st_mtime, "taken": photo.taken}
+
+    def _set_dates(
+        self, progress: ProgressFn | None, changes: list[tuple[str, dict | None, str | float]]
+    ) -> tuple[int, int]:
+        """Write date tags (when given) and the file date; keep each photo's key.
+
+        ``changes`` holds (key, tags or None, file date as EXIF text or a timestamp).
+        Returns (photos whose EXIF changed, photos where only the file date changed).
+        """
+        exif_done = file_only = 0
+        for n, (key, tags, when) in enumerate(changes, 1):
+            photo = self.photos[key]
+            if progress:
+                progress(n, len(changes), f"Gravando a data de {photo.current}")
+            path = self.folder / photo.current
+            wrote = False
+            if tags is not None and _is_jpeg(path):
+                try:
+                    self.aliases[write_dates(path, tags)] = key  # at once: the content changed
+                    wrote = True
+                    taken = tags.get(str(piexif.ExifIFD.DateTimeOriginal))
+                    photo.taken = taken or ""
+                except Exception:
+                    wrote = False
+            stamp = parse_taken(when).timestamp() if isinstance(when, str) else float(when)
+            os.utime(path, (stamp, stamp))
+            stat = path.stat()
+            photo.size, photo.mtime = stat.st_size, stat.st_mtime
+            if wrote:
+                exif_done += 1
+            else:
+                file_only += 1
+            if n % 50 == 0:
+                self.save()
+        return exif_done, file_only
 
     def _rename_two_phase(self, pairs: list[tuple[str, str]]) -> None:
         for i, (src, dst) in enumerate(pairs):
@@ -615,7 +753,11 @@ class Library:
         last = next((b for b in reversed(self.history) if b.get("status") == "done"), None)
         return bool(last) and last.get("type") == "order"
 
-    def undo(self) -> int:
+    def last_step_has_dates(self) -> bool:
+        last = next((b for b in reversed(self.history) if b.get("status") == "done"), None)
+        return bool(last) and bool(last.get("dates"))
+
+    def undo(self, progress: ProgressFn | None = None) -> int:
         """Reverse the last step: a rename batch or an order change."""
         self._ensure_scanned()
         while self.history and self.history[-1].get("status") != "done":
@@ -634,6 +776,13 @@ class Library:
             return 0  # files were renamed elsewhere; keep the step rather than lose it
         batch["status"] = "undoing"
         self.save()
+        old = [e for e in batch.get("dates", []) if e["key"] in self.photos]
+        if old:
+            self._set_dates(
+                progress, [(e["key"], e["tags"] if e["tags"] is not None else None, e["mtime"]) for e in old]
+            )
+            for e in old:
+                self.photos[e["key"]].taken = e["taken"]
         self._rename_two_phase(pairs)
         for cur, prev in pairs:
             by_name[cur].current = prev
@@ -641,7 +790,7 @@ class Library:
             self.order = batch["order"]
         self.history.pop()
         self.save()
-        return len(pairs)
+        return len(pairs) or len(old)
 
     def restore_plan(self) -> PlanResult:
         """Plan that gives every photo its original name back."""

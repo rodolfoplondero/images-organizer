@@ -1,0 +1,7 @@
+# What the tests need: the app minus the face model (tests use a fake detector).
+numpy>=1.26
+scipy>=1.11
+pillow>=10.0
+pillow-heif>=0.16
+piexif>=1.1.3
+pytest>=8.0

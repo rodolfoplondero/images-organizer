@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from organizer.core import Face, Library, read_taken
+from organizer.core import Face, Library, name_date, read_dates, read_taken
 
 DIM = 16
 SIDE = 128
@@ -335,3 +335,90 @@ def test_move_block_lands_at_the_asked_position():
     assert moved[4:6] == ["k3", "k9"] and len(moved) == 10  # block keeps its order
     assert move_block(keys, {"k1"}, 99)[-1] == "k1"
     assert move_block(keys, {"k5"}, 0)[0] == "k5"
+
+
+# ------------------------------------------------------------- dates for Google Fotos
+
+
+def make_jpeg(folder: Path, name: str, seed: int, orientation: int = 0, taken: str = "") -> Path:
+    rng = np.random.default_rng(seed)
+    img = Image.fromarray(rng.integers(0, 255, (48, 64, 3), dtype=np.uint8))
+    exif = Image.Exif()
+    if orientation:
+        exif[0x0112] = orientation
+    if taken:
+        exif.get_ifd(0x8769)[36867] = taken
+    path = folder / name
+    img.save(path, "JPEG", quality=90, exif=exif.tobytes())
+    return path
+
+
+def pixels(path: Path) -> np.ndarray:
+    with Image.open(path) as img:
+        return np.asarray(img.convert("RGB"))
+
+
+@pytest.fixture
+def jpegs(tmp_path: Path) -> Path:
+    make_jpeg(tmp_path, "IMG-20260726-WA0003.jpg", 1)  # WhatsApp: no EXIF at all
+    make_jpeg(tmp_path, "IMG-20260726-WA0001.jpg", 2)
+    make_jpeg(tmp_path, "camera.jpg", 3, orientation=6, taken="2026:07:26 18:30:00")
+    make_photo(tmp_path, "screen.png", [], 4)  # PNG: only the file date can change
+    return tmp_path
+
+
+def open_plain(folder: Path) -> Library:
+    lib = Library(folder)
+    lib.scan()
+    lib.analyze(lambda img: [])
+    return lib
+
+
+def test_name_date_and_first_date(jpegs: Path):
+    assert name_date("IMG-20260726-WA0003.jpg").day == 26
+    assert name_date("0001__IMG-20260726-WA0003.jpg").day == 26
+    assert name_date("camera.jpg") is None
+    assert open_plain(jpegs).first_date().strftime("%Y-%m-%d %H:%M") == "2026-07-26 00:00"
+
+
+def test_dates_follow_the_order_lossless_and_keep_orientation(jpegs: Path):
+    from datetime import datetime
+
+    lib = open_plain(jpegs)
+    keys = list(reversed(lib.propose().keys))
+    before = {k: pixels(jpegs / lib.photos[k].current) for k in keys}
+    width = 4
+    lib.apply(
+        lib.plan({k: f"{n:0{width}d}" for n, k in enumerate(keys, 1)}), order=keys, start=datetime(2026, 7, 26, 15, 0)
+    )
+    assert lib.dates_written == (3, 1)
+    paths = [jpegs / lib.photos[k].current for k in keys]
+    taken = [read_dates(p)["36867"] for p in paths if p.suffix == ".jpg"]
+    assert taken == sorted(taken) and taken[0].startswith("2026:07:26 15:00")
+    mtimes = [p.stat().st_mtime for p in paths]
+    assert mtimes == sorted(mtimes) and len(set(mtimes)) == len(mtimes)
+    for k in keys:
+        assert np.array_equal(pixels(jpegs / lib.photos[k].current), before[k])  # image data untouched
+    camera = next(p for p in paths if "camera" in p.name)
+    with Image.open(camera) as img:
+        assert img.getexif().get(0x0112) == 6
+
+
+def test_rescan_after_dates_keeps_keys_and_undo_restores(jpegs: Path):
+    from datetime import datetime
+
+    lib = open_plain(jpegs)
+    keys = lib.propose().keys
+    lib.apply(lib.plan({}), order=keys, start=datetime(2026, 1, 2, 3, 4, 5))
+    for p in jpegs.glob("*.jpg"):
+        os.utime(p, (1_000_000, 1_000_000))  # e.g. copied by a sync tool: forces a full hash
+    lib2 = Library(jpegs)
+    lib2.scan()
+    assert set(lib2.photos) == set(keys) and not lib2.pending_analysis()
+    assert lib2.undo() == len(keys)
+    wa = read_dates(jpegs / "IMG-20260726-WA0001.jpg")
+    assert wa == {"306": None, "36867": None, "36868": None}  # had none, has none again
+    assert read_dates(jpegs / "camera.jpg")["36867"] == "2026:07:26 18:30:00"
+    lib3 = Library(jpegs)
+    lib3.scan()
+    assert set(lib3.photos) == set(keys) and not lib3.can_undo()
